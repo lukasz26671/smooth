@@ -1,6 +1,4 @@
-//! Updating. The new version is fetched, checked and tried before anything is replaced. The old file
-//! stays next to it, and that old program watches over the first seconds of the new one: if it does not
-//! start, everything goes back to how it was.
+//! Release update support is intentionally disabled in this source build.
 use crate::jobs::{Link, Msg};
 use crate::{guard, win};
 use smooth_core::i18n::tr;
@@ -51,27 +49,13 @@ fn gh(args: &[&str]) -> Option<Vec<u8>> {
 }
 
 pub fn look(link: &Link) {
-    let link = link.clone();
-    thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
-            Err(_) => Answer::Silence,
-        }));
-    });
+    link.send(Msg::Release(Answer::Nothing));
 }
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
 pub fn fetch(link: &Link, r: Release, trial: bool) {
-    let link = link.clone();
-    thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
-        link.send(Msg::Updated(done));
-    });
+    let _ = (r, trial);
+    link.send(Msg::Updated(Err("Automatic updates are disabled in this build".into())));
 }
 fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
     let mut told = 0;

@@ -118,12 +118,12 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
-            let mut v = vec![
-                i(g::PASTE, tr("Paste"), Act::Paste(*id)),
-                i(g::COPY, tr("Copy"), Act::StashCopy(*id)),
-                i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id)),
-                None,
-            ];
+            let mut v = vec![i(g::PASTE, tr("Paste"), Act::Paste(*id)), i(g::COPY, tr("Copy"), Act::StashCopy(*id))];
+            // What is on the shelf stays anyway.
+            if !x.shelf {
+                v.push(i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id)));
+            }
+            v.push(None);
             match &x.kind {
                 StashKind::Files(f) => {
                     if let Some(f) = f.first() {
@@ -132,15 +132,18 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     }
                 }
                 StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
-                StashKind::Image(p) => {
-                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
-                }
+                StashKind::Image(p) => v.extend([
+                    i(g::WINDOW, tr("Open"), Act::Url(p.clone())),
+                    i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())),
+                    i(g::TEXT, tr("Copy the text in it"), Act::Words(p.clone())),
+                    i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone())),
+                ]),
                 _ => {}
             }
             if v.last().is_some_and(|l| l.is_some()) {
                 v.push(None);
             }
-            v.push(bad(g::DELETE, tr("Delete"), Act::StashDelete(*id)));
+            v.push(if x.shelf { i(g::CLOSE, tr("Take off the shelf"), Act::StashDelete(*id)) } else { bad(g::DELETE, tr("Delete"), Act::StashDelete(*id)) });
             v
         }
     }

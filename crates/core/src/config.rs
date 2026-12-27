@@ -1,5 +1,6 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
 use crate::color::Color;
+use crate::devices::{Device, Kind};
 use crate::feeds::Town;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -51,13 +52,22 @@ choice!(
 );
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
+choice!(
+    /// Which colours the interface is made of: the wallpaper-tinted default, or the neutral glass theme.
+    Skin { Tinted, Glass }
+);
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Lang { Auto, En, Pl });
 choice!(Size { Normal, Small, Large, Larger });
+choice!(
+    /// How much of what is on it the shelf shows: small icons, or previews on a panel and an island with more room.
+    ShelfSize { Small, Large }
+);
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(BatteryShow { Rings, Numbers });
 
 impl Size {
     pub fn factor(self) -> f32 {
@@ -95,9 +105,12 @@ impl Engine {
 pub enum Island {
     Status,
     Pill,
+    Workspaces,
     Apps,
+    Desktop,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -105,11 +118,30 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    Shelf,
+    Batteries,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Pill,
+        Island::Workspaces,
+        Island::Apps,
+        Island::Desktop,
+        Island::Memory,
+        Island::Cpu,
+        Island::Gpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+        Island::Tray,
+        Island::Shelf,
+        Island::Batteries,
+    ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -129,6 +161,29 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub batteries: Batteries,
+    pub modules: ModuleCfg,
+}
+
+/// What the batteries show and say, beyond the warnings, which are under `[alerts]` where they always were.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Batteries {
+    pub show: BatteryShow,
+    /// Where only a few steps are known, a number marked as an estimate instead of a word.
+    pub steps_as_numbers: bool,
+    /// A sound with each message about a battery.
+    pub sound: bool,
+    pub controllers: bool,
+    pub mice: bool,
+    pub keyboards: bool,
+    pub headphones: bool,
+    /// No device is ever asked anything; only what arrives by itself is read.
+    pub listen_only: bool,
+    /// Ids of devices that are left out.
+    pub hidden: Vec<String>,
+    /// Names of one's own, by id.
+    pub names: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +209,7 @@ pub struct General {
 #[serde(default)]
 pub struct Look {
     pub theme: Theme,
+    pub skin: Skin,
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
@@ -217,8 +273,11 @@ impl Bar {
 #[serde(default)]
 pub struct Home {
     pub media: bool,
+    pub media_pill: bool,
     pub timer: bool,
     pub stash: bool,
+    pub shelf: bool,
+    pub shelf_size: ShelfSize,
     pub todo: bool,
     pub notifications: bool,
     pub calendar: bool,
@@ -240,6 +299,11 @@ pub struct SearchCfg {
     pub recent: bool,
     /// Every app below the pins in Start; without it the search still finds them.
     pub all_apps: bool,
+    /// Explorer shortcuts in the footer of Start.
+    pub shortcut_explorer: bool,
+    pub shortcut_downloads: bool,
+    pub shortcut_documents: bool,
+    pub shortcut_pictures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -253,6 +317,19 @@ pub struct Alerts {
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
     pub shots: bool,
     pub muted: Vec<String>,
+    pub battery_low: u8,
+    pub battery_on: bool,
+    pub battery_full: bool,
+}
+
+/// Where the shelf is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shelf {
+    Off,
+    /// A tab in what the pill opens.
+    Pill,
+    /// An island of its own.
+    Bar,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -286,6 +363,13 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+/// Modules of your own. A module file is off until its id is listed here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModuleCfg {
+    pub enabled: Vec<String>,
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -300,7 +384,7 @@ impl Default for General {
             clock: Clock::Auto,
             week_starts_monday: true,
             welcomed: false,
-            updates: true,
+            updates: false,
         }
     }
 }
@@ -308,6 +392,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::Auto,
+            skin: Skin::Tinted,
             glass: Glass::Live,
             tint: 0.62,
             accent: String::new(),
@@ -324,7 +409,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Workspaces, Apps, Ai, Desktop],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -345,7 +430,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { media: true, media_pill: true, timer: true, stash: true, shelf: true, shelf_size: ShelfSize::Small, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
@@ -355,12 +440,12 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: true, all_apps: true }
+        Self { engine: Engine::Google, files: true, recent: true, all_apps: true, shortcut_explorer: true, shortcut_downloads: true, shortcut_documents: true, shortcut_pictures: true }
     }
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![], battery_low: 20, battery_on: true, battery_full: true }
     }
 }
 impl Default for Games {
@@ -379,6 +464,70 @@ impl Default for Ai {
         Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
     }
 }
+impl Default for Batteries {
+    fn default() -> Self {
+        Self {
+            show: BatteryShow::Rings,
+            steps_as_numbers: false,
+            sound: false,
+            controllers: true,
+            mice: true,
+            keyboards: true,
+            headphones: true,
+            listen_only: false,
+            hidden: vec![],
+            names: BTreeMap::new(),
+        }
+    }
+}
+impl Batteries {
+    /// Whether devices of this kind are wanted. What is of no known kind always is.
+    pub fn kind(&self, k: Kind) -> bool {
+        match k {
+            Kind::Pad => self.controllers,
+            Kind::Mouse => self.mice,
+            Kind::Keyboard => self.keyboards,
+            Kind::Headphones => self.headphones,
+            Kind::Other => true,
+        }
+    }
+    /// A device found in several ways has several ids; any of them will do.
+    pub fn is_hidden(&self, ids: &[String]) -> bool {
+        ids.iter().any(|i| self.hidden.contains(i))
+    }
+    pub fn hide(&mut self, ids: &[String], hide: bool) {
+        self.hidden.retain(|i| !ids.contains(i));
+        if hide {
+            self.hidden.extend(ids.iter().cloned());
+        }
+    }
+    pub fn name_of(&self, ids: &[String]) -> Option<&str> {
+        ids.iter().find_map(|i| self.names.get(i)).map(String::as_str)
+    }
+    /// An empty name gives a device its own name back.
+    pub fn rename(&mut self, ids: &[String], name: &str) {
+        for i in ids {
+            match name.trim() {
+                "" => drop(self.names.remove(i)),
+                n => drop(self.names.insert(i.clone(), n.into())),
+            }
+        }
+    }
+    /// Those of all that was found that the bar, the panel and the messages are about, under the names chosen for them.
+    pub fn wanted(&self, found: &[Device]) -> Vec<Device> {
+        let wanted = found.iter().filter(|d| self.kind(d.kind) && !self.is_hidden(&d.ids));
+        wanted
+            .map(|d| {
+                let mut d = d.clone();
+                if let Some(n) = self.name_of(&d.ids) {
+                    d.name = n.into();
+                }
+                d
+            })
+            .collect()
+    }
+}
+
 impl Ai {
     /// What to show for a limit of which this share, 0–1, is used.
     pub fn shown(&self, used: f32) -> f32 {
@@ -389,6 +538,25 @@ impl Ai {
     }
 }
 impl Config {
+    /// An island of the shelf takes the place of its tab, so that it is never in two places.
+    pub fn shelf(&self) -> Shelf {
+        match self.home.shelf {
+            _ if self.bar.order.contains(&Island::Shelf) => Shelf::Bar,
+            true => Shelf::Pill,
+            false => Shelf::Off,
+        }
+    }
+    pub fn large_shelf(&self) -> bool {
+        self.home.shelf_size == ShelfSize::Large
+    }
+    pub fn put_shelf(&mut self, to: Shelf) {
+        self.home.shelf = to != Shelf::Off;
+        if to != Shelf::Bar {
+            self.bar.order.retain(|i| *i != Island::Shelf);
+        } else if self.shelf() != Shelf::Bar {
+            self.bar.order.push(Island::Shelf);
+        }
+    }
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
         let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
@@ -419,6 +587,8 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            batteries: section(&t, "batteries"),
+            modules: section(&t, "modules"),
         };
         c.repair();
         c
@@ -431,6 +601,10 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        if self.look.skin == Skin::Glass {
+            // The Glass skin is drawn by the live lens; wallpaper and solid would turn it off.
+            self.look.glass = Glass::Live;
+        }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
@@ -438,6 +612,8 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        let mut on = std::collections::HashSet::new();
+        self.modules.enabled = std::mem::take(&mut self.modules.enabled).into_iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty() && on.insert(s.clone())).collect();
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -456,6 +632,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glass_skin_keeps_the_live_background() {
+        let mut c = Config::default();
+        c.look.skin = Skin::Glass;
+        c.look.glass = Glass::Solid;
+        c.repair();
+        assert_eq!(c.look.glass, Glass::Live);
+        c.look.skin = Skin::Tinted;
+        c.look.glass = Glass::Solid;
+        c.repair();
+        assert_eq!(c.look.glass, Glass::Solid);
+    }
+
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");
@@ -504,6 +693,68 @@ mod tests {
         assert_eq!(Config::parse("not toml ["), Config::default());
     }
     #[test]
+    fn the_shelf_is_in_one_place() {
+        let mut c = Config::default();
+        assert_eq!(c.shelf(), Shelf::Pill);
+        for to in [Shelf::Bar, Shelf::Bar, Shelf::Pill, Shelf::Bar, Shelf::Off, Shelf::Pill] {
+            c.put_shelf(to);
+            assert_eq!(c.shelf(), to);
+            assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Shelf).count(), (to == Shelf::Bar) as usize);
+        }
+        // Its island switched off by hand, it is back in the pill.
+        c.put_shelf(Shelf::Bar);
+        c.bar.order.pop();
+        assert_eq!(c.shelf(), Shelf::Pill);
+    }
+    #[test]
+    fn the_shelf_is_small_until_told_otherwise() {
+        let large = |s: &str| Config::parse(s).large_shelf();
+        // A file from before there was a choice, one with a large shelf, one with a slip in it.
+        assert_eq!([large("[home]\nshelf = true\n"), large("[home]\nshelf_size = \"large\"\n"), large("[home]\nshelf_size = \"huge\"\n")], [false, true, false]);
+        let c = Config::parse("[home]\nshelf_size = \"huge\"\ntodo = false\n");
+        assert!(!c.home.todo && c.home.shelf);
+    }
+    #[test]
+    fn older_settings_keep_their_batteries() {
+        let c = Config::parse("[alerts]\nbattery_low = 30\nbattery_on = false\n");
+        assert_eq!((c.alerts.battery_low, c.alerts.battery_on, c.alerts.battery_full, &c.batteries), (30, false, true, &Batteries::default()));
+        assert!(!c.batteries.steps_as_numbers && !c.batteries.sound && !c.batteries.listen_only);
+        let b = Config::parse("[batteries]\nshow = \"numbers\"\nsteps_as_numbers = true\nlisten_only = true\nmice = \"no\"\n").batteries;
+        assert_eq!((b.show, b.steps_as_numbers, b.listen_only, b.mice, b.sound), (BatteryShow::Numbers, true, true, true, false));
+        let mut c = Config::default();
+        c.batteries.listen_only = true;
+        c.batteries.hide(&["a".into()], true);
+        c.batteries.rename(&[r"\\?\hid#vid_046d&pid_c547#{4d1e55b2}#1".into()], "Desk mouse");
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+    fn device(id: &str, kind: Kind) -> Device {
+        Device { ids: vec![id.into()], name: id.into(), kind, charge: crate::devices::Charge { level: 50, rough: false, charging: false } }
+    }
+    #[test]
+    fn a_kind_that_is_off_is_left_out() {
+        let all = [device("pad", Kind::Pad), device("mouse", Kind::Mouse), device("keys", Kind::Keyboard), device("ears", Kind::Headphones), device("else", Kind::Other)];
+        let left = |b: Batteries| b.wanted(&all).into_iter().map(|d| d.name).collect::<Vec<_>>();
+        assert_eq!(left(Batteries::default()).len(), 5);
+        assert_eq!(left(Batteries { controllers: false, keyboards: false, ..Default::default() }), ["mouse", "ears", "else"]);
+        assert_eq!(left(Batteries { mice: false, headphones: false, ..Default::default() }), ["pad", "keys", "else"]);
+    }
+    #[test]
+    fn one_device_is_hidden_or_renamed_by_any_of_its_ids() {
+        let both = Device { ids: vec!["air".into(), "cable".into()], ..device("G502", Kind::Mouse) };
+        let all = [both.clone(), device("other", Kind::Mouse)];
+        let mut b = Batteries::default();
+        b.rename(&both.ids, "  Desk  ");
+        assert_eq!(b.wanted(&all)[0].name, "Desk");
+        assert_eq!(b.name_of(&["cable".into()]), Some("Desk"));
+        b.rename(&both.ids, " ");
+        assert!(b.names.is_empty());
+        b.hide(&both.ids, true);
+        b.hide(&both.ids, true);
+        assert_eq!((b.hidden.len(), b.wanted(&all).len(), b.is_hidden(&["air".into()])), (2, 1, true));
+        b.hide(&both.ids, false);
+        assert_eq!((b.hidden.len(), b.wanted(&all).len()), (0, 2));
+    }
+    #[test]
     fn limits_count_down_unless_told_otherwise() {
         let ai = |s: &str| Config::parse(s).ai;
         assert_eq!((ai("").shown(0.25), ai("[ai]\ncount = \"used\"\n").shown(0.25)), (0.75, 0.25));
@@ -516,6 +767,12 @@ mod tests {
         let copy = p.with_extension("broken.toml");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
+    }
+    #[test]
+    fn enabled_modules_are_tidied() {
+        let c = Config::parse("[modules]\nenabled = [\"B\", \"a\", \"b\", \" \"]\n");
+        assert_eq!(c.modules.enabled, vec!["b", "a"]);
+        assert!(Config::parse("").modules.enabled.is_empty());
     }
     #[test]
     fn values_are_clamped() {

@@ -4,21 +4,24 @@ use crate::state::{Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass_ps::InkTone;
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
-use smooth_core::color::Color;
+use smooth_core::color::{Color, Palette};
 use smooth_core::config::Edge;
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
 /// What painting needs to know.
+#[derive(Clone, Copy)]
 pub struct Cx<'a> {
     pub gfx: &'a Rc<Gfx>,
     pub st: &'a State,
@@ -26,6 +29,14 @@ pub struct Cx<'a> {
     pub ctx: Ctx,
     pub scale: f32,
     pub lens: &'a Lens,
+    /// The palette of the surface being painted.
+    pub pal: Palette,
+}
+
+impl<'a> Cx<'a> {
+    pub fn with_pal(self, pal: Palette) -> Self {
+        Cx { pal, ..self }
+    }
 }
 
 const TILE: f32 = 480.0;
@@ -71,10 +82,10 @@ impl Body {
         clip.SetClip(&c.CreateInsetClip()?)?;
         let scroller = c.CreateContainerVisual()?;
         clip.Children()?.InsertAtTop(&scroller)?;
-        let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
+        let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.pal.glow)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
-        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
+        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.pal.faint))?)?;
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
@@ -83,11 +94,12 @@ impl Body {
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
         let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
-        let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let from = (((self.scroll - TILE * 1.5) / TILE).floor() as i32).clamp(0, last);
+        let to = (((self.scroll + self.area.h + TILE * 1.5) / TILE).floor() as i32).clamp(0, last);
         let kids = self.scroller.Children()?;
+        let pad = if again { 0 } else { 3 };
         self.strips.retain(|i, l| {
-            let keep = (from - !again as i32..=to + !again as i32).contains(i);
+            let keep = (from - pad..=to + pad).contains(i);
             if !keep {
                 let _ = kids.Remove(&l.visual);
             }
@@ -108,6 +120,7 @@ impl Body {
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    ui.c = cx.pal;
                     views::body(&mut ui, w);
                     *out = ui.out;
                 })
@@ -124,7 +137,7 @@ impl Body {
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
-                    let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.st.pal.accent)?;
+                    let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.pal.accent)?;
                     kids.InsertAtTop(&f.visual)?;
                     self.ring = Some(f);
                 }
@@ -139,7 +152,7 @@ impl Body {
         match (self.out.caret, &self.caret) {
             (Some(r), Some(c)) => c.place(px(r, k))?,
             (Some(r), None) => {
-                let c = Caret::new(cx.gfx, cx.st.pal.accent)?;
+                let c = Caret::new(cx.gfx, cx.pal.accent)?;
                 kids.InsertAtTop(&c.visual)?;
                 c.place(px(r, k))?;
                 self.caret = Some(c);
@@ -172,10 +185,10 @@ impl Body {
     }
     /// Put the mark on the right edge where the scrolling has got to.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
-        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
+        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(28.0);
         let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
-        self.thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: h * k })?;
-        glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
+        self.thumb.SetSize(Vector2 { X: (4.0 * k).round(), Y: h * k })?;
+        glide(&self.thumb, ((self.area.w - 5.0) * k).round(), y * k, spring)
     }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
@@ -306,6 +319,7 @@ impl Page {
         let mut out = Out::default();
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
+            ui.c = cx.pal;
             views::draw(&mut ui, w);
             out = ui.out;
         })?;
@@ -353,7 +367,7 @@ impl Page {
     }
 
     fn parts(&mut self, cx: &Cx) -> Result<()> {
-        let (k, pal, kids) = (cx.scale, &cx.st.pal, self.root.Children()?);
+        let (k, pal, kids) = (cx.scale, &cx.pal, self.root.Children()?);
         let area = (self.size.w, self.size.h);
         match self.out.ring {
             Some((r, q)) => {
@@ -459,7 +473,7 @@ impl Page {
                     d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
                 }
                 _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
+                    let changed = !live.sprite.looks_like(s) || live.sprite.r.w != s.r.w;
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
@@ -472,7 +486,7 @@ impl Page {
                         let more = if s.magnify { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
                             let a = p.area();
-                            draw_sprite(p, &cx.st.pal, &s.draw, a)
+                            draw_sprite(p, &cx.pal, s, a)
                         })?;
                         l.stretch()?;
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
@@ -585,7 +599,7 @@ impl Page {
         }
         let time = cx.motion.bloom();
         let Some(((x, y), (r, q))) = at.zip(self.spot(p).and_then(|s| Some((s.r, s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
-        let c = cx.st.pal.glow;
+        let c = cx.pal.glow;
         let light = c.alpha((c.a * 3.2).min(0.5));
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
@@ -670,7 +684,7 @@ impl Page {
         match glow {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
-                    let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
+                    let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.pal.glow)?;
                     self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
                     self.hover = Some(f);
                 }
@@ -707,7 +721,7 @@ impl Page {
         }
         let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
         let k = cx.scale;
-        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.st.pal.text);
+        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.pal.text);
         match p {
             Place::Chrome(_) => {
                 if self.focus.is_none() {
@@ -738,12 +752,28 @@ impl Page {
         }
     }
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
-    pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
-        let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
+    pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32, smooth: bool) -> Result<bool> {
+        let spring = if smooth { cx.motion.follow().map(|s| Spring::new(s.omega * 0.55, 1.0)) } else { None };
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
             Some(b) => b.go(cx, w, b.scroll + by, spring).map(|_| true),
             None => Ok(false),
         }
+    }
+    /// Whether `(local_x, local_y)` is on the interactive scrollbar strip of a scrollable body.
+    pub fn on_scrollbar(&self, local_x: f32, local_y: f32) -> bool {
+        self.body.as_ref().is_some_and(|b| b.limit() > 0.0 && local_y >= b.area.y && local_y <= b.area.bottom() && local_x >= b.area.right() - 7.0 && local_x <= b.area.right() + 8.0)
+    }
+    /// Jump/scrub the scroll position to match `local_y` along the scrollbar track.
+    pub fn scroll_to_point(&mut self, cx: &Cx, w: &What, local_y: f32) -> Result<bool> {
+        let Some(b) = self.body.as_mut().filter(|b| b.limit() > 0.0) else { return Ok(false) };
+        let h = (b.area.h * b.area.h / b.total.max(1.0)).max(28.0);
+        let frac = ((local_y - b.area.y - h / 2.0) / (b.area.h - h).max(1.0)).clamp(0.0, 1.0);
+        b.go(cx, w, frac * b.limit(), None).map(|_| true)
+    }
+    /// All body spots with a `drag` tag, in page-local coordinates.
+    pub fn body_drags(&self) -> Vec<(String, Rect)> {
+        let Some(b) = &self.body else { return vec![] };
+        b.out.spots.iter().filter_map(|s| Some((s.drag.clone()?, s.r.offset(b.area.x, b.area.y - b.scroll)))).collect()
     }
 
     fn leave(&self, time: Duration) -> Result<()> {
@@ -767,6 +797,7 @@ impl Page {
 }
 
 pub struct Surface {
+    pub id: u64,
     pub what: What,
     key: views::Key,
     /// The list under the chrome changed since anyone asked: places have new numbers.
@@ -776,7 +807,21 @@ pub struct Surface {
     old: Vec<(Page, Instant)>,
     /// Where it is or is heading, in units of the interface.
     pub rect: Rect,
+    /// The ink voted for this pane's backdrop; `None` until the first vote or
+    /// outside adaptive glass.
+    pub ink: Option<InkTone>,
+    /// The logical pane rect the current ink vote describes.
+    ink_rect: Option<Rect>,
+    /// A different ink waiting to hold long enough before replacing `ink`.
+    ink_pending: Option<(InkTone, Instant)>,
+    ink_changed: Option<Instant>,
+    /// The palette the current page was painted with.
+    painted: Option<Palette>,
+    /// Whether the glass material is the lens one (hidden compositor visuals).
+    lens: bool,
 }
+
+static NEXT_SURFACE: AtomicU64 = AtomicU64::new(1);
 
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
@@ -785,12 +830,105 @@ impl Surface {
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
-        glass.style(style, &cx.st.pal)?;
+        glass.style(style, &cx.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface {
+            id: NEXT_SURFACE.fetch_add(1, Ordering::Relaxed),
+            what: what.clone(),
+            key: views::key(cx.st, what),
+            swapped: false,
+            page: Page::new(cx, &glass)?,
+            glass,
+            old: vec![],
+            rect: r,
+            ink: None,
+            ink_rect: None,
+            ink_pending: None,
+            ink_changed: None,
+            painted: None,
+            lens: style.lens,
+        };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
+        s.painted = Some(cx.pal);
         Ok(s)
+    }
+
+    /// The palette this pane paints with: the adaptive glass palette once its
+    /// backdrop has been voted, otherwise the shell's palette. Settings always
+    /// keeps the ordinary theme palette so it stays readable in the glass theme.
+    pub fn palette(&self, st: &State) -> Palette {
+        if matches!(self.what, What::Settings(_)) {
+            return st.system_palette();
+        }
+        match self.ink {
+            Some(tone) => Palette::glass(!tone.light(), st.cfg.look.tint).with_glass_ink(1.0),
+            None => st.pal,
+        }
+    }
+
+    /// Change the glass material without touching the content.
+    pub fn restyle(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+        if self.lens != style.lens {
+            self.glass.style(style, &cx.pal)?;
+            self.lens = style.lens;
+        }
+        Ok(())
+    }
+
+    /// Record a backdrop ink vote for pane rect `r`. The first vote for a new
+    /// rect applies at once; a later change under the same pane must hold to
+    /// keep moving scenery behind the glass from flickering the palette.
+    /// Returns whether the ink changed.
+    pub fn offer_ink(&mut self, tone: InkTone, r: Rect, now: Instant) -> bool {
+        if self.ink_rect != Some(r) {
+            self.ink_rect = Some(r);
+            self.ink_pending = None;
+            if self.ink == Some(tone) {
+                return false;
+            }
+            self.ink = Some(tone);
+            self.ink_changed = Some(now);
+            return true;
+        }
+        if self.ink == Some(tone) {
+            self.ink_pending = None;
+            return false;
+        }
+        const DWELL: Duration = Duration::from_millis(140);
+        const COOLDOWN: Duration = Duration::from_millis(450);
+        match self.ink_pending {
+            Some((pending, since)) if pending == tone => {
+                if now.saturating_duration_since(since) < DWELL || self.ink_changed.is_some_and(|t| now.saturating_duration_since(t) < COOLDOWN) {
+                    return false;
+                }
+                self.ink = Some(tone);
+                self.ink_pending = None;
+                self.ink_changed = Some(now);
+                true
+            }
+            _ => {
+                self.ink_pending = Some((tone, now));
+                false
+            }
+        }
+    }
+
+    /// The held tone to pass to the ink shader: only when the current vote
+    /// actually describes the pane's current rect.
+    pub fn held_ink(&self) -> Option<InkTone> {
+        if self.ink_rect == Some(self.rect) {
+            self.ink
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_ink(&mut self) {
+        self.ink = None;
+        self.ink_rect = None;
+        self.ink_pending = None;
+        self.ink_changed = None;
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
@@ -805,6 +943,7 @@ impl Surface {
         }
         self.what = what.clone();
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
+        let palette_changed = self.painted != Some(cx.pal);
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
             self.key = key;
@@ -816,7 +955,7 @@ impl Surface {
             let mut next = Page::new(cx, &self.glass)?;
             // The selection frame crosses over from the old page.
             if let Some(at) = ring {
-                let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
+                let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.pal.accent)?;
                 f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
                 next.root.Children()?.InsertAtTop(&f.visual)?;
                 next.size = px(r, cx.scale);
@@ -838,15 +977,29 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
+        } else if palette_changed {
+            // Same content, new backdrop ink: swap the palette without a page transition,
+            // keeping the scrolled part where it was.
+            let scroll = self.page.body.as_ref().map(|b| b.scroll);
+            let mut next = Page::new(cx, &self.glass)?;
+            next.paint(cx, &self.glass, what, r, false)?;
+            if let (Some(scroll), Some(b)) = (scroll, next.body.as_mut()) {
+                let to = scroll.clamp(0.0, b.limit());
+                if to > 0.0 {
+                    b.go(cx, what, to, None)?;
+                }
+            }
+            std::mem::replace(&mut self.page, next).remove(&self.glass);
         } else if sized || other || dirty & views::topics(what) != 0 {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
+        self.painted = Some(cx.pal);
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        self.glass.style(style, &cx.pal)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
@@ -856,6 +1009,8 @@ impl Surface {
             b.resume(cx, &self.what, old.scroll)?;
         }
         std::mem::replace(&mut self.page, next).remove(&self.glass);
+        self.painted = Some(cx.pal);
+        self.lens = style.lens;
         Ok(())
     }
     /// A point of the overlay as a point of the page, if it is on this glass.

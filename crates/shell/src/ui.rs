@@ -75,6 +75,9 @@ pub mod g {
     pub const WINDOW: char = '\u{E8A7}';
     pub const FOCUS: char = '\u{F272}';
     pub const TODO: char = '\u{E9D5}';
+    pub const MOUSE: char = '\u{E962}';
+    pub const PAD: char = '\u{E7FC}';
+    pub const SHELF: char = '\u{E7B8}';
     pub const STASH: char = '\u{F0E3}';
     pub const BOLT: char = '\u{E945}';
     pub const SCREEN: char = '\u{E7F4}';
@@ -85,6 +88,7 @@ pub mod g {
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const WORKSPACES: char = '\u{E7C4}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
@@ -129,6 +133,8 @@ pub struct Sprite {
     pub key: String,
     pub r: Rect,
     pub draw: Drawn,
+    /// A small picture in its lower right corner.
+    pub badge: Option<Rc<Bitmap>>,
     /// Grows when the pointer comes near.
     pub magnify: bool,
 }
@@ -292,14 +298,34 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
         self.p.fill(r, 12.0, self.c.well);
-        let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
-        for ((label, on, act), cell) in items.iter().zip(cells) {
+        let mut rest = r.inset(3.0, 3.0);
+        // All the same width, unless one of them would not fit. Then each gets what it needs and a share of the rest.
+        let need: Vec<f32> = items.iter().map(|i| self.p.measure(&i.0, 12.5, 600) + 12.0).collect();
+        let room = rest.w - 3.0 * (items.len().max(1) - 1) as f32;
+        let same = room / items.len().max(1) as f32;
+        let spare = (room - need.iter().sum::<f32>()) / items.len().max(1) as f32;
+        let fits = spare < 0.0 || need.iter().all(|n| *n <= same);
+        for ((label, on, act), need) in items.iter().zip(need) {
+            let cell = rest.cut_left(if fits { same } else { need + spare });
+            rest.cut_left(3.0);
             if *on {
                 self.p.fill(cell, 9.5, self.c.raised);
             }
             self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
             let s = self.spot(cell, label, 9.5, act.clone());
             s.role = Role::Radio(*on);
+        }
+    }
+
+    /// A segmented choice that cannot be changed: drawn muted, with no clickable spots.
+    pub fn segments_locked(&mut self, r: Rect, items: &[(String, bool)]) {
+        self.p.fill(r, 12.0, self.c.well);
+        let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
+        for ((label, on), cell) in items.iter().zip(cells) {
+            if *on {
+                self.p.fill(cell, 9.5, self.c.raised);
+            }
+            self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, self.c.faint);
         }
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
@@ -387,8 +413,14 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
     p.text(&l, r, Ui::style(r.h * 0.5, 600, c.dim, Align::Center));
 }
 
-pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
-    match d {
+impl Sprite {
+    pub fn looks_like(&self, o: &Sprite) -> bool {
+        self.draw == o.draw && self.badge.as_ref().map(Rc::as_ptr) == o.badge.as_ref().map(Rc::as_ptr)
+    }
+}
+
+pub fn draw_sprite(p: &Painter, c: &Palette, s: &Sprite, r: Rect) {
+    match &s.draw {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
@@ -400,6 +432,11 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                 p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
             }
         }
+    }
+    if let Some(b) = &s.badge {
+        // Large enough to read a number, small enough to leave the icon recognisable.
+        let n = (r.w * 0.6).round();
+        p.image_fit(b, rect(r.right() - n, r.bottom() - n, n, n), 1.0);
     }
 }
 

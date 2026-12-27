@@ -25,9 +25,12 @@ pub enum Msg {
     Key(os::keys::Key),
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),
+    /// The words in a picture.
+    Words(Result<String, String>),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
+    Devices(Vec<smooth_core::devices::Device>),
     Screens(Vec<os::power::Screen>),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
@@ -194,8 +197,8 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
 }
 
 /// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<Option<bool>> {
-    let (tx, rx) = channel::<Option<bool>>();
+pub fn stats(link: &Link) -> Sender<(Option<bool>, bool, bool)> {
+    let (tx, rx) = channel::<(Option<bool>, bool, bool)>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
@@ -203,7 +206,8 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
             while let Ok(t) = rx.try_recv() {
                 top = t;
             }
-            let now = s.sample();
+            let (top, gpu, details) = top;
+            let now = s.sample_with_gpu(gpu, details);
             link.send(Msg::Stats(now, top.map(|m| s.top(6, m))));
         }
     });
@@ -304,6 +308,10 @@ pub fn weather(link: &Link, t: &Town) {
     );
     let link = link.clone();
     thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
+}
+pub fn words(link: &Link, path: String) {
+    let link = link.clone();
+    thread("words", move || link.send(Msg::Words(os::ocr::read(&path).map_err(|e| e.message()))));
 }
 pub fn towns(link: &Link, name: &str) {
     let lang = if smooth_core::i18n::polish() { "pl" } else { "en" };

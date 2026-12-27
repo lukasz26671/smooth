@@ -7,6 +7,7 @@ use crate::surface::{Poke, STEP};
 use crate::views::topic;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
+use smooth_core::module;
 use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
@@ -80,6 +81,14 @@ impl App {
                 }
                 self.set(|c| c.bar.start_pins = Some(v));
             }
+            Act::NameDevice(ids) => {
+                let t = TextBox::new(self.st.cfg.batteries.name_of(&ids).unwrap_or(""));
+                // What is being written in another row counts first.
+                self.set_field(None);
+                self.st.naming = ids.first().cloned();
+                self.st.drafts.insert(Field::DeviceName, t);
+                self.set_field(Some(Field::DeviceName));
+            }
             Act::Uninstall(id) => {
                 self.expect();
                 self.close(false);
@@ -125,6 +134,14 @@ impl App {
                 wins::close(h);
                 self.after(Tick::Windows, 200);
             }
+            Act::ShowDesktop => {
+                self.close(false);
+                util::thread("desktop", util::show_desktop);
+            }
+            Act::TaskView => {
+                self.close(false);
+                util::thread("taskview", util::task_view);
+            }
 
             Act::Media(c) => {
                 if c == media::Cmd::Toggle {
@@ -135,6 +152,10 @@ impl App {
                     }
                 }
                 let _ = self.to.media.send(c);
+            }
+            Act::Words(path) => {
+                self.close(true);
+                jobs::words(&self.link, path);
             }
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
@@ -176,6 +197,20 @@ impl App {
             Act::StashClear => {
                 let gone = self.st.stash.clear();
                 self.forget_pictures(gone);
+            }
+            Act::ShelfOpen(id) => {
+                let files = match self.st.stash.get(id).map(|i| &i.kind) {
+                    Some(StashKind::Files(f)) => f.clone(),
+                    _ => return,
+                };
+                match files.into_iter().find(|f| std::path::Path::new(f).exists()) {
+                    Some(f) => self.act(Act::Url(f), at),
+                    None => self.say(tr("It is no longer there"), tr("The file was moved or deleted")),
+                }
+            }
+            Act::ShelfClear => {
+                self.st.stash.clear_shelf();
+                self.forget_pictures(vec![]);
             }
             Act::TodoDone(i) => {
                 if let Some(t) = self.st.todos.get_mut(i) {
@@ -354,6 +389,34 @@ impl App {
                     self.close(true);
                     self.say(tr("Copied"), &t);
                 }
+            }
+            Act::Module(id, action) => {
+                // A module may have been switched off since its result was shown.
+                if !self.st.cfg.modules.enabled.contains(&id) {
+                    return;
+                }
+                match action {
+                    module::Action::Open { target } => self.act(Act::Url(target), at),
+                    module::Action::Copy { text } => self.act(Act::Copy(text), at),
+                    module::Action::Run { program, args, admin } => {
+                        let args = module::command_line(&args);
+                        self.expect();
+                        self.close(false);
+                        util::thread("module", move || {
+                            util::run(&program, &args, admin);
+                        });
+                    }
+                }
+            }
+            Act::ModulesReload => {
+                self.st.modules = crate::modules::Store::load();
+                self.refresh_search();
+                self.dirty = topic::ALL;
+            }
+            Act::ModulesFolder => {
+                let dir = crate::modules::dir();
+                let _ = std::fs::create_dir_all(&dir);
+                self.act(Act::Url(dir.to_string_lossy().into_owned()), at);
             }
             Act::Town(t) => {
                 self.st.drafts.insert(Field::Town, TextBox::default());
@@ -583,7 +646,7 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Name | Field::Font | Field::Github | Field::DeviceName => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -597,6 +660,11 @@ impl App {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
+            }
+            Field::DeviceName => {
+                let Some(id) = self.st.naming.take() else { return };
+                let ids = self.st.seen.iter().find(|d| d.ids.contains(&id)).map_or(vec![id], |d| d.ids.clone());
+                self.set(|c| c.batteries.rename(&ids, &t));
             }
             _ => {}
         }

@@ -10,8 +10,9 @@ use crate::views::topic;
 use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{Color, Palette};
+use smooth_core::color::Color;
 use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::devices::{self as gear, Wanted};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -22,7 +23,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
+use smooth_platform::{audio, devices, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -44,6 +45,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Draw the glass theme's material.
+    Glass,
     Cover,
     Tip,
     /// The pointer left a preview.
@@ -124,9 +127,10 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
+    pub devices: Sender<devices::Cmd>,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
-    pub stats: Sender<Option<bool>>,
+    pub stats: Sender<(Option<bool>, bool, bool)>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
@@ -140,6 +144,13 @@ pub struct Run {
     pub hands_off: bool,
     /// Only on these screens: the first is bit 0. None of them means whatever the settings say.
     pub screens: u32,
+}
+
+/// The sound Windows has for a message.
+fn chime() {
+    unsafe {
+        let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+    }
 }
 
 pub struct App {
@@ -162,6 +173,8 @@ pub struct App {
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
+    /// Whether they are being watched, and which of them were spoken about.
+    batteries: (bool, smooth_core::devices::Warner),
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Where it is, on which input window.
@@ -237,6 +250,7 @@ impl App {
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        st.modules = crate::modules::Store::load();
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
@@ -249,12 +263,14 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
+            devices: devices::start(link.post(Msg::Devices)),
             notes: notify::start(link.post(Msg::Notes)),
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
         };
+        let _ = to.devices.send(devices::Cmd::ListenOnly(st.cfg.batteries.listen_only));
         let mut a = App {
             gfx,
             st,
@@ -273,6 +289,7 @@ impl App {
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
+            batteries: (false, Default::default()),
             hover: None,
             pointer: None,
             last: (0, 0),
@@ -330,6 +347,9 @@ impl App {
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
+        }
+        if a.screens.iter().any(|s| s.has_lens()) {
+            a.after(Tick::Glass, 8);
         }
         Ok(a)
     }
@@ -403,6 +423,12 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        // A low battery that could not be mentioned: whatever ends the quiet wakes the loop, so nothing has
+        // to watch for it. And the pill says one thing at a time.
+        let free = self.st.toast.as_ref().is_none_or(|t| t.until <= Instant::now());
+        if self.batteries.0 && self.batteries.1.waiting() && free && self.may_say() {
+            self.battery_news();
+        }
         if self.dirty != 0 {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
@@ -461,7 +487,7 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
+        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network);
         let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
@@ -477,6 +503,12 @@ impl App {
             );
         } else if !stats {
             self.cancel(Tick::Stats);
+        }
+        // Also behind a game: that is when a controller runs out.
+        let batteries = widget == Some(Island::Batteries) || self.st.cfg.bar.order.contains(&Island::Batteries);
+        if batteries != self.batteries.0 {
+            self.batteries.0 = batteries;
+            let _ = self.to.devices.send(devices::Cmd::Watch(batteries));
         }
         // The second hand: a running timer, or a song that is being looked at.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
@@ -530,7 +562,9 @@ impl App {
                     Some(What::Widget(Island::Cpu)) => Some(false),
                     _ => None,
                 };
-                let _ = self.to.stats.send(top);
+                let details = self.panel() == Some(&What::Widget(Island::Gpu));
+                let gpu = details || self.st.cfg.bar.order.contains(&Island::Gpu);
+                let _ = self.to.stats.send((top, gpu, details));
             }
             Tick::Pill => {
                 let now = Instant::now();
@@ -562,6 +596,21 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
+            Tick::Glass => {
+                let now = Instant::now();
+                let mut any = false;
+                let mut changed = false;
+                for s in &mut self.screens {
+                    changed |= s.glass_tick(&self.st, now);
+                    any |= s.has_lens();
+                }
+                if changed {
+                    self.dirty |= topic::ALL;
+                }
+                if any {
+                    self.after(Tick::Glass, 8);
+                }
+            }
             Tick::Look => {
                 self.look_around();
                 self.after(Tick::Look, 2000);
@@ -739,7 +788,33 @@ impl App {
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
+            Ev::Outside(x, y) => self.outside(x, y),
             e => self.input(e),
+        }
+    }
+
+    /// A button went down at screen point (`x`, `y`). On our own glass the press itself
+    /// answers; anywhere else (another program, the desktop) what is open closes, the way
+    /// losing the keyboard used to do it — except the desktop never takes the keyboard.
+    fn outside(&mut self, x: i32, y: i32) {
+        if self.shown.panel.is_none() && self.shown.menu.is_none() {
+            return;
+        }
+        // A tray app's own menu takes clicks outside us on purpose; the
+        // tray-menu state machine decides when Quick settings should close.
+        if self.tray_menu.is_some() {
+            return;
+        }
+        if let Some(n) = self.screens.iter().position(|s| x >= s.m.x && x < s.m.x + s.m.w && y >= s.m.y && y < s.m.y + s.m.h) {
+            let (lx, ly) = self.screens[n].point(x - self.screens[n].m.x, y - self.screens[n].m.y);
+            if self.screens[n].hit(&self.st, lx, ly).is_some() {
+                return;
+            }
+        }
+        if !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Switcher | What::Welcome(_))) {
+            self.close(false);
+        } else {
+            self.close_menu();
         }
     }
 
@@ -762,7 +837,7 @@ impl App {
             self.activated();
             for s in &self.screens {
                 // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                if self.tray_menu.as_ref().is_none_or(|menu| menu.input != s.input) {
                     s.raise();
                 }
             }
@@ -860,6 +935,15 @@ impl App {
                 st.track = t;
                 self.dirty |= topic::MEDIA;
             }
+            Msg::Words(found) => match found {
+                Ok(t) if t.is_empty() => self.say(tr("No text in this picture"), ""),
+                Ok(t) => {
+                    if self.copy(&t) {
+                        self.say(tr("Text copied"), &t);
+                    }
+                }
+                Err(e) => self.say(tr("Windows could not read this picture"), &e),
+            },
             Msg::Levels(v) => {
                 st.levels = v;
                 for s in self.screens.iter().filter(|s| s.has_wave()) {
@@ -879,6 +963,11 @@ impl App {
                     st.net = n;
                     self.dirty |= topic::NET;
                 }
+            }
+            Msg::Devices(v) => {
+                (st.devices, st.seen) = (st.cfg.batteries.wanted(&v), v);
+                self.dirty |= topic::DEVICES;
+                self.battery_news();
             }
             Msg::Screens(v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
@@ -903,6 +992,14 @@ impl App {
             }
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
+                if let Some((_, load)) = s.gpu.first() {
+                    st.gpu.push_back(*load);
+                    if st.gpu.len() > 60 {
+                        st.gpu.pop_front();
+                    }
+                } else {
+                    st.gpu.clear();
+                }
                 st.traffic.push_back((s.down as f32, s.up as f32));
                 while st.cpu.len() > 60 {
                     st.cpu.pop_front();
@@ -1095,7 +1192,7 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        self.st.pal = crate::state::palette(&cfg.look, dark, accent);
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
@@ -1110,6 +1207,9 @@ impl App {
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
+        }
+        if self.screens.iter().any(|s| s.has_lens()) && !self.waiting(Tick::Glass) {
+            self.after(Tick::Glass, 8);
         }
         self.dirty = topic::ALL;
     }
@@ -1208,6 +1308,7 @@ impl App {
             tray::stop();
             taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
+            self.st.badges.clear();
         }
         self.reserve();
     }
@@ -1234,7 +1335,7 @@ impl App {
         self.apps_again = vec![10_000, 4000];
         self.later(Tick::Apps, ms);
     }
-    fn refresh_search(&mut self) {
+    pub fn refresh_search(&mut self) {
         if self.panel() != Some(&What::Start) {
             return;
         }
@@ -1474,7 +1575,7 @@ impl App {
         });
         let island = match &what {
             What::Widget(i) => *i,
-            What::Weather | What::Quick(_) => Island::Status,
+            What::Weather | What::Notes | What::Quick(_) => Island::Status,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
@@ -1562,11 +1663,14 @@ impl App {
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Widget(Island::Batteries) => {
+                let _ = self.to.devices.send(devices::Cmd::Look);
+            }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();
             }
-            What::Widget(Island::Memory | Island::Cpu | Island::Disk | Island::Network) => {
+            What::Widget(Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network) => {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
@@ -1694,6 +1798,28 @@ impl App {
         crate::uia::announce(self, &format!("{title} {body}"));
         self.dirty |= topic::NOTES;
     }
+    /// Whether the pill would be seen saying something of our own.
+    fn may_say(&self) -> bool {
+        !self.game && self.st.cfg.alerts.in_pill && !self.quiet()
+    }
+    /// Speak up about batteries: nearly empty, full, or switched on just now.
+    fn battery_news(&mut self) {
+        let a = &self.st.cfg.alerts;
+        let want = Wanted { low: a.battery_low, full: a.battery_full, here: a.battery_on };
+        let aloud = self.may_say();
+        // The pill has room for one. Another low battery comes after it, the rest the island shows.
+        let Some((n, d)) = self.batteries.1.news(&self.st.devices, want, aloud).first().map(|(n, d)| (*n, (*d).clone())) else { return };
+        let left = d.charge.says(self.st.cfg.batteries.steps_as_numbers);
+        let text = match n {
+            gear::News::Low => format!("{}: {left}", tr("Battery is running low")),
+            gear::News::Full => tr("Fully charged").into(),
+            gear::News::Here => format!("{}, {left}", tr("Connected")),
+        };
+        self.say(&d.name, &text);
+        if self.st.cfg.batteries.sound {
+            chime();
+        }
+    }
     /// Whether the tray icons are shown in a panel, which has the keyboard. On the bar they leave it where it is.
     fn tray_in_panel(&self) -> bool {
         self.panel() == Some(&What::Quick(Quick::Main))
@@ -1765,6 +1891,10 @@ impl App {
                 drop(icons);
                 self.st.tray = v;
                 self.dirty |= topic::TRAY;
+            }
+            tray::Event::Badges(v) => {
+                self.st.badges = v.into_iter().map(|(w, p)| (w, Bitmap::new(p.w, p.h, p.bgra.clone()))).collect();
+                self.dirty |= topic::APPS;
             }
             tray::Event::Balloon { hwnd, title, body } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
@@ -1908,9 +2038,7 @@ impl App {
 
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
-        unsafe {
-            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
-        }
+        chime();
         let len = smooth_core::date::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
         self.dirty |= topic::TIMER;
@@ -1973,6 +2101,16 @@ impl App {
         if was.ai != now.ai {
             self.after(Tick::Limits, 0);
         }
+        if was.batteries != now.batteries {
+            if was.batteries.listen_only != now.batteries.listen_only {
+                let _ = self.to.devices.send(devices::Cmd::ListenOnly(now.batteries.listen_only));
+            }
+            self.st.devices = now.batteries.wanted(&self.st.seen);
+            self.batteries.1.start_over();
+            if self.batteries.0 {
+                self.battery_news();
+            }
+        }
         if now.general.updates && !was.general.updates {
             self.look_for_update();
         }
@@ -1985,6 +2123,9 @@ impl App {
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
+        }
+        if was.modules != now.modules {
+            self.refresh_search();
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);

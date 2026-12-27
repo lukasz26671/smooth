@@ -13,15 +13,17 @@ written in Rust, drawn by the compositor that Windows itself uses. No browser en
 ## What it does
 
 **The bar** has one island per thing: apps, date and weather, memory, processor, disks, network, AI plan limits, GitHub
-activity, screen time, wallpaper. Drag islands and apps to reorder them. Icons grow under the pointer, windows show live
-previews that can be dragged to where the window should go, a program that wants you turns amber. It appears on every
-screen, at the bottom or at the top, and always in the middle, whatever is on it. It can hide by itself, always or only
-while a window reaches it: touch the edge of the screen and it comes out from under the pointer, spreading to both
-sides.
+activity, screen time, wallpaper, and the batteries of your controllers, mouse, keyboard and headphones. Drag islands
+and apps to reorder them. Icons grow under the pointer, windows show live previews that can be dragged to where the
+window should go, a program that wants you turns amber. It appears on every screen, at the bottom or at the top, and
+always in the middle, whatever is on it. It can hide by itself, always or only while a window reaches it: touch the edge
+of the screen and it comes out from under the pointer, spreading to both sides.
 
 Hover over a player on the bar to play, pause or skip tracks from its window preview. Smooth shows the controls the
 player offers to Windows when it can match the app to a single media session. Turn off *Settings → Home panel → Music*
 to hide these controls.
+
+Enable **Graphics processor** under Settings → Bar for a GPU graph. Click it to see engine loads, dedicated video memory, temperature when available and top apps on the selected hardware adapter. Smooth prefers the GPU with the most dedicated memory and ignores software renderers. The island uses Windows GPU performance counters and shows a dash if no reading is available.
 
 **It answers to the touch.** Icons give way when pressed and hop when they open something, until its window is there. Buttons
 light up from the point of the click, islands rise to meet the pointer. There is a calm style without the bounces, and
@@ -31,7 +33,9 @@ three speeds.
 notification, a volume change, a microphone or camera in use, a login code to copy. Click it and it becomes the home panel:
 
 - player with seeking, timer and focus mode;
-- stash: the last things you copied, and files you dropped on the pill, ready to be dragged out again into any program;
+- stash: the last things you copied, ready to be dragged out again into any program;
+- shelf: files and texts you dropped on the pill. They stay there until you take them off. It can also be an island of its own,
+  and be made large, with a preview of each file;
 - to-do list, notifications, calendar. “Dentist at 3 pm tomorrow” is enough to add an event.
 
 **What you copied** opens with <kbd>Win</kbd>+<kbd>V</kbd>: texts, links, colours, files, and pictures you can actually see.
@@ -43,8 +47,8 @@ closer look and draw on it. If you do nothing, it goes away by itself, and is in
 ![The clipboard list and a screenshot in the pill](docs/images/clipboard.jpg)
 
 **Start and search** open with the Windows key: apps, Steam games, settings, files, sums, a few words with a meaning
-of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
-its file is, or uninstalls it.
+of their own (`timer 10`, `yt lo-fi`, `gh rust`), the web, or [commands of your own](#your-own-modules). A right click
+on an app pins it, runs it as administrator, shows where its file is, or uninstalls it.
 
 **Alt+Tab** shows live windows. Type to filter, press a number to jump, Delete to close.
 
@@ -116,9 +120,7 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 
 Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 
-**Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
-it. Smooth is back within a second or two, with a running timer still running. If the new version does not start, the old one takes its place
-again. Nothing is installed without that click, and *Settings → About* has a switch to stop looking.
+This source build does not fetch or install updates. Build a new version from reviewed source when you want to update.
 
 ## What it costs
 
@@ -144,7 +146,7 @@ else talks to the network only once you switch it on:
 
 | | |
 |---|---|
-| New versions | nothing about you or your computer, to [GitHub](https://github.com/fursonek/smooth/releases) |
+| New versions | disabled in this source build |
 | Weather | what you type to find your town, then its coordinates, to [Open-Meteo](https://open-meteo.com) |
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |
@@ -169,6 +171,59 @@ can put a limit on the bar:
 
 `used` is a percentage unless there is an `of`. `resets_at` is a date or Unix seconds, `minutes` is how long the limit runs; both
 may be left out. For several accounts, give a list of these, or `{"accounts": [...]}`. The file is read again every few minutes.
+
+### Cursor limits in this source build
+
+Cursor does not provide a documented personal-plan usage API. This repository includes
+`tools\cursor-limits.py`, an offline helper that reads Cursor's local
+`%USERPROFILE%\.cursor\ai-tracking\ai-code-tracking.db` database read-only and writes
+`cursor-limits.json` for Smooth. It never reads Cursor credentials or accesses the network.
+
+For example, for a 200-event period resetting on 2027-01-01:
+
+```powershell
+python tools\cursor-limits.py --limit 200 --period-start 2026-12-01 --reset 2027-01-01
+```
+
+Then select `cursor-limits.json` under *Settings → AI limits → Something else*.
+The generated local activity value is not Cursor's official billing total. To show the
+real value from the Cursor dashboard, create `cursor-usage.json` beside the script:
+
+```json
+{
+  "label": "Cursor plan",
+  "used": 40,
+  "of": 200,
+  "resets_at": "2027-02-01"
+}
+```
+
+The generator then shows both the manually entered plan usage and the separate local
+activity indicator. It never attempts to read Cursor credentials or call private APIs.
+
+To refresh it automatically every five minutes using Windows Task Scheduler:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install-cursor-limits-task.ps1 `
+  -Limit 200 -PeriodStart 2026-12-01 -Reset 2027-01-01
+```
+
+Remove the task with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install-cursor-limits-task.ps1 `
+  -Uninstall
+```
+
+To hide the currently playing card in the pill, turn off
+*Settings → Home panel → Music*.
+
+## Your own modules
+
+*Settings → Modules* adds commands of your own to Start and search. A module is a TOML file in
+`%LOCALAPPDATA%\Smooth\modules` that can open a link or file, run a program, or copy text. Modules
+are off until enabled; actions run only when selected. See [docs/MODULES.md](docs/MODULES.md) and
+[`examples/modules/getting-started.toml`](examples/modules/getting-started.toml).
 
 ## Known limits
 

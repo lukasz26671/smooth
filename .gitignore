@@ -1,3 +1,5 @@
 /target/
 *.pdb
 /out/
+cursor-limits.json
+cursor-usage.json

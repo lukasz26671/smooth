@@ -8,7 +8,7 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
-use smooth_core::config::{Bar, Island};
+use smooth_core::config::{Bar, Config, Island, Shelf};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
@@ -38,6 +38,10 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
+    /// A pinned app being reordered inside Start.
+    StartPin(String, Slot),
+    /// Scrubbing a panel's scrollbar thumb.
+    Scroll(Slot),
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
@@ -50,7 +54,7 @@ const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
 /// How far one notch of the wheel scrolls.
-const NOTCH: f32 = 92.0;
+const NOTCH: f32 = 76.0;
 
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
@@ -133,6 +137,14 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
+                    (_, Some(key)) if far > APP_DRAG && key.starts_with("start:") => {
+                        let (slot, place) = (*slot, *place);
+                        let id = key["start:".len()..].to_string();
+                        self.hide_tip();
+                        self.feel(n, slot, place, None);
+                        self.grab = Grab::StartPin(id.clone(), slot);
+                        self.drag_start_pin(n, slot, &id, x, y);
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
@@ -166,7 +178,15 @@ impl App {
                 let (f, slot) = (*f, *slot);
                 self.place_caret(n, slot, f, x, true);
             }
+            Grab::StartPin(id, slot) => {
+                let (id, slot) = (id.clone(), *slot);
+                self.drag_start_pin(n, slot, &id, x, y);
+            }
             Grab::App(..) => self.drag_app(n, x),
+            Grab::Scroll(slot) => {
+                let slot = *slot;
+                self.scrub_scroll(n, slot, y);
+            }
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x);
@@ -349,6 +369,12 @@ impl App {
             return;
         }
         let Some((slot, place)) = hit else { return };
+        if button == Button::Left && self.screens[n].surface(slot).is_some_and(|s| s.page.on_scrollbar(x - s.rect.x, y - s.rect.y)) {
+            win::capture(Some(h));
+            self.grab = Grab::Scroll(slot);
+            self.scrub_scroll(n, slot, y);
+            return;
+        }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
@@ -466,6 +492,8 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::StartPin(..) => {}
+            Grab::Scroll(_) => {}
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -502,7 +530,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) => {}
+            Grab::Text(..) | Grab::StartPin(..) | Grab::Scroll(_) => {}
         }
     }
 
@@ -580,6 +608,28 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
+    fn scrub_scroll(&mut self, n: usize, slot: Slot, y: f32) {
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+            let what = s.what.clone();
+            s.page.scroll_to_point(cx, &what, y - s.rect.y)
+        });
+    }
+    fn drag_start_pin(&mut self, n: usize, slot: Slot, id: &str, x: f32, y: f32) {
+        let Some(s) = self.screens[n].surface(slot) else { return };
+        let (lx, ly) = (x - s.rect.x, y - s.rect.y);
+        let tiles: Vec<(String, Rect)> = s.page.body_drags().into_iter().filter_map(|(k, r)| Some((k.strip_prefix("start:")?.to_string(), r))).collect();
+        let Some(target) = tiles.iter().min_by(|a, b| (a.1.cx() - lx).hypot(a.1.cy() - ly).total_cmp(&(b.1.cx() - lx).hypot(b.1.cy() - ly))) else {
+            return;
+        };
+        if target.0 == id {
+            return;
+        }
+        let mut pins = crate::views::start::pinned(&self.st);
+        if let (Some(from), Some(to)) = (pins.iter().position(|p| p == id), pins.iter().position(|p| p == &target.0)) {
+            move_item(&mut pins, from, to);
+            self.set(|c| c.bar.start_pins = Some(pins));
+        }
+    }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));
         self.dirty |= topic::VIEW;
@@ -611,7 +661,7 @@ impl App {
         }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
-            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
+            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH, delta.abs() >= 60)
         });
         self.hover = None;
         self.point(n, Some((x, y)));
@@ -747,6 +797,11 @@ impl App {
                         self.set_field(None);
                         self.forget_password();
                         self.dirty |= topic::VIEW;
+                    }
+                    Some(Field::DeviceName) => {
+                        // The old name stays.
+                        self.st.naming = None;
+                        self.set_field(None);
                     }
                     _ => self.close(true),
                 }
@@ -1118,13 +1173,27 @@ impl App {
 
     pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
         let Some(n) = self.index(h) else { return };
+        self.hold_over(at.is_some());
         match at {
             Some((x, y)) => {
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].point(x, y);
-                let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
+                let over = self.screens[n].hit(&self.st, x, y).map(|h| h.0);
+                let (shelf, on_pill) = (self.st.cfg.shelf(), over == Some(Slot::Bar(Island::Pill)));
+                let to = drop_tab(&self.st.cfg);
+                if let Some(to) = to.filter(|to| self.panel() == Some(&What::Home) && self.st.tab != *to) {
+                    self.st.tab = to;
+                    self.dirty |= topic::VIEW;
+                }
+                if shelf == Shelf::Bar {
+                    // It has a place of its own, and the pill leads there too.
+                    if (on_pill || over == Some(Slot::Bar(Island::Shelf))) && self.shown.panel.is_none() {
+                        if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Shelf)) {
+                            self.open_soft(What::Widget(Island::Shelf), m, r);
+                        }
+                    }
+                } else if let Some(to) = to.filter(|_| on_pill && self.shown.panel.is_none()) {
+                    (self.st.tab, self.st.day) = (to, self.st.today());
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
                         self.open_soft(What::Home, m, r);
                     }
@@ -1134,12 +1203,20 @@ impl App {
             None => self.after(Tick::Unhover, 350),
         }
     }
+    fn hold_over(&mut self, on: bool) {
+        if self.st.over != on {
+            self.st.over = on;
+            self.dirty |= topic::VIEW;
+        }
+    }
     pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
         use smooth_core::stash::StashKind;
-        if !files.is_empty() {
-            self.keep(StashKind::Files(files));
-        } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-            self.keep(StashKind::Text(t));
+        self.hold_over(false);
+        let what = if files.is_empty() { text.filter(|t| !t.trim().is_empty()).map(StashKind::Text) } else { Some(StashKind::Files(files)) };
+        match what {
+            Some(k) if self.st.cfg.shelf() != Shelf::Off => self.shelve(k),
+            Some(k) => self.keep(k),
+            None => {}
         }
         self.after(Tick::Unhover, 1200);
     }
@@ -1190,6 +1267,15 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     }
 }
 
+/// The tab of Home that shows where a drop goes, if one does. A shelf on the bar is not in Home.
+fn drop_tab(cfg: &Config) -> Option<Tab> {
+    match cfg.shelf() {
+        Shelf::Pill => Some(Tab::Shelf),
+        Shelf::Off => cfg.home.stash.then_some(Tab::Stash),
+        Shelf::Bar => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1297,16 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn a_drop_shows_only_the_tab_it_goes_to() {
+        let mut cfg = Config::default();
+        for (shelf, tab) in [(Shelf::Pill, Some(Tab::Shelf)), (Shelf::Bar, None), (Shelf::Off, Some(Tab::Stash))] {
+            cfg.put_shelf(shelf);
+            assert_eq!(drop_tab(&cfg), tab, "{shelf:?}");
+        }
+        cfg.home.stash = false;
+        assert_eq!(drop_tab(&cfg), None);
     }
 }

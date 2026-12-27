@@ -2,7 +2,7 @@
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, AppsOn, Config, Island};
+use smooth_core::config::{Agents, AppsOn, Config, Island, Look, Skin};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
@@ -37,6 +37,8 @@ pub enum What {
     Quick(Quick),
     Widget(Island),
     Weather,
+    /// The notifications shown by Windows.
+    Notes,
     /// The windows of one app.
     Windows(String),
     /// One of them, taken from there by the pointer.
@@ -76,23 +78,27 @@ pub enum Page {
     General,
     Look,
     Bar,
+    Batteries,
     Home,
     Search,
     Alerts,
     Keys,
     Ai,
     Feeds,
+    Modules,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 13] =
+        [Page::General, Page::Look, Page::Bar, Page::Batteries, Page::Home, Page::Search, Page::Modules, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
     Stash,
+    Shelf,
     Todo,
     Notes,
 }
@@ -114,6 +120,8 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// A name of one's own for a device with a battery.
+    DeviceName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +161,8 @@ pub enum Act {
     Pin(String),
     Unpin(String),
     StartPin(String, bool),
+    /// Write a name of one's own for the device with these ids.
+    NameDevice(Vec<String>),
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
@@ -163,6 +173,8 @@ pub enum Act {
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
+    /// Copy the words in a picture.
+    Words(String),
     Timer(i64),
     Focus,
     TimerPause,
@@ -174,6 +186,8 @@ pub enum Act {
     StashPin(u64),
     StashDelete(u64),
     StashClear,
+    ShelfOpen(u64),
+    ShelfClear,
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
@@ -210,6 +224,11 @@ pub enum Act {
     Url(String),
     Reveal(String),
     Copy(String),
+    /// Run what an installed module offers; only while that module is switched on.
+    Module(String, smooth_core::module::Action),
+    /// Read the modules folder again.
+    ModulesReload,
+    ModulesFolder,
     Town(Town),
     Set(Change),
     Autostart(bool),
@@ -220,6 +239,8 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    ShowDesktop,
+    TaskView,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -349,6 +370,8 @@ pub struct State {
     pub names: HashMap<String, String>,
     pub active: isize,
     pub attention: HashSet<isize>,
+    /// What programs put on their taskbar buttons, by window.
+    pub badges: HashMap<isize, Rc<Bitmap>>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
@@ -365,6 +388,12 @@ pub struct State {
     pub mixer: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
+    /// What has a battery of its own, as the settings want it shown.
+    pub devices: Vec<smooth_core::devices::Device>,
+    /// All that was found, with those that are not wanted.
+    pub seen: Vec<smooth_core::devices::Device>,
+    /// An id of the device whose name is being written.
+    pub naming: Option<String>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
@@ -372,6 +401,7 @@ pub struct State {
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
+    pub gpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
@@ -391,6 +421,8 @@ pub struct State {
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
     pub stash: Stash,
+    /// Something from another program is held over us.
+    pub over: bool,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
     pub found: crate::jobs::Found,
@@ -421,14 +453,27 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub modules: crate::modules::Store,
+}
+
+pub fn palette(look: &Look, dark: bool, accent: Color) -> Palette {
+    match look.skin {
+        Skin::Glass => Palette::glass(dark, look.tint),
+        Skin::Tinted => Palette::new(dark, accent, look.tint),
+    }
 }
 
 impl State {
+    pub fn system_palette(&self) -> Palette {
+        let accent = Color::parse(&self.cfg.look.accent).unwrap_or(self.accent);
+        Palette::new(self.pal.dark, accent, self.cfg.look.tint)
+    }
+
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
-            pal: Palette::new(true, accent, cfg.look.tint),
+            pal: palette(&cfg.look, true, accent),
             cfg,
             look,
             accent,
@@ -440,6 +485,7 @@ impl State {
             names: Default::default(),
             active: 0,
             attention: Default::default(),
+            badges: Default::default(),
             agents: None,
             tasks: vec![],
             order: vec![],
@@ -455,12 +501,16 @@ impl State {
             mixer: false,
             net: Default::default(),
             battery: None,
+            devices: vec![],
+            seen: vec![],
+            naming: None,
             screens: vec![],
             mode: None,
             plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
             cpu: Default::default(),
+            gpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
             notes: vec![],
@@ -476,6 +526,7 @@ impl State {
             own: vec![],
             todos: vec![],
             stash: Default::default(),
+            over: false,
             screen: Default::default(),
             accounts: vec![],
             found: Default::default(),
@@ -501,6 +552,7 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            modules: Default::default(),
         }
     }
     pub fn today(&self) -> Date {
@@ -593,13 +645,13 @@ impl State {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.as_ref().is_some_and(|t| t.playing) {
+        } else if self.cfg.home.media_pill && self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some(i) = self.next_event() {
             Pill::Next(i)
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.track.is_some() {
+        } else if self.cfg.home.media_pill && self.track.is_some() {
             Pill::Media
         } else {
             Pill::Idle
@@ -618,6 +670,10 @@ impl State {
         } else {
             waiting
         }
+    }
+    /// The badge of an app is that of its first window that has one.
+    pub fn badge(&self, t: &Task) -> Option<Rc<Bitmap>> {
+        t.windows.iter().find_map(|w| self.badges.get(w)).cloned()
     }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
@@ -672,6 +728,16 @@ mod tests {
         assert_eq!(shown(&st, 1), "pin0 a2 b1");
     }
     #[test]
+    fn an_app_wears_the_badge_of_one_of_its_windows() {
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        let task = |windows: &[isize]| Task { id: "a".into(), windows: windows.to_vec(), pinned: true };
+        let b = Bitmap::new(1, 1, vec![255; 4]);
+        st.badges.insert(11, b.clone());
+        assert!(st.badge(&task(&[10, 11])).is_some_and(|x| Rc::ptr_eq(&x, &b)));
+        assert!(st.badge(&task(&[10])).is_none() && st.badge(&task(&[])).is_none());
+    }
+    #[test]
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
         let d = Date::new(2026, 12, 24);
@@ -681,5 +747,14 @@ mod tests {
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
+    }
+
+    #[test]
+    fn settings_keeps_a_non_glass_palette_under_the_glass_skin() {
+        let mut cfg = Config::default();
+        cfg.look.skin = Skin::Glass;
+        let st = State::new(cfg, os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
+        assert!(st.pal.glass, "the shell palette is the glass one");
+        assert!(!st.system_palette().glass, "settings keep the ordinary theme palette");
     }
 }

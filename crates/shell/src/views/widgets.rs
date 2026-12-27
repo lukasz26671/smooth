@@ -4,6 +4,7 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::{Count, Island, Seat};
 use smooth_core::date::{span, Date, DAY};
+use smooth_core::devices::Device;
 use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
@@ -12,6 +13,8 @@ use smooth_platform::wins::Win;
 
 const PAD: f32 = 18.0;
 const TOP: usize = 6;
+/// The room one battery takes in its panel.
+const DEVICE: f32 = 72.0;
 const TRANSPORT: f32 = 44.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
@@ -20,6 +23,10 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, 376.0),
+        What::Notes => {
+            let body = if st.notes.is_empty() { 110.0 } else { st.notes.len().min(6) as f32 * 64.0 + 4.0 };
+            (380.0, (PAD * 2.0 + 36.0 + body).min(max))
+        }
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
             let cols = n.min(4) as f32;
@@ -27,11 +34,26 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
+            Island::Gpu => (360.0, (PAD * 2.0 + 122.0 + 60.0 + 64.0 + 34.0 + TOP as f32 * 38.0).min(max)),
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
             Island::Github => (400.0, 260.0),
+            Island::Batteries => (330.0, (PAD * 2.0 + 34.0 + st.devices.len().max(2) as f32 * DEVICE + 40.0).min(max)),
+            Island::Shelf if st.cfg.large_shelf() => {
+                let w = super::home::LARGE_W.min(ctx.w - 24.0);
+                (w, (PAD * 2.0 + 30.0 + super::home::large_height(st, w - 2.0 * PAD)).min(max).min(600.0))
+            }
+            Island::Shelf => (
+                440.0,
+                PAD * 2.0
+                    + 30.0
+                    + match super::home::shelf_height(st) {
+                        0.0 => 150.0,
+                        h => (h + 6.0).min(400.0),
+                    },
+            ),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
             Island::Apps => {
@@ -57,6 +79,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
     let mut a = ui.p.area().inset(PAD, PAD);
     let i = match w {
         What::Weather => return weather(ui, a),
+        What::Notes => return notes_panel(ui, a),
         What::Windows(id) => return app_windows(ui, id),
         What::Carried(h) => {
             if let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) {
@@ -75,19 +98,70 @@ pub fn draw(ui: &mut Ui, w: &What) {
             big(ui, &mut a, v, tr("in use"));
             top(ui, a, true);
         }
-        Island::Cpu => {
-            title(ui, &mut a, tr("Processor"), "");
+        Island::Cpu | Island::Gpu => {
+            let gpu = i == Island::Gpu;
+            title(ui, &mut a, if gpu { tr("Graphics processor") } else { tr("Processor") }, "");
+            let load = if gpu {
+                let Some((_, v)) = st.stats.gpu.first() else {
+                    ui.center(tr("Not available"), a, 14.0, 400, c.dim);
+                    return;
+                };
+                *v
+            } else {
+                st.stats.cpu
+            };
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
             ui.card(r);
             r = r.inset(14.0, 12.0);
-            ui.text(&percent(st.stats.cpu), r.cut_left(86.0), 26.0, 600, c.text);
-            let mut h: Vec<f32> = st.cpu.iter().copied().collect();
+            ui.text(&percent(load), r.cut_left(86.0), 26.0, 600, c.text);
+            let mut h: Vec<f32> = (if gpu { &st.gpu } else { &st.cpu }).iter().copied().collect();
             while h.len() < 60 {
                 h.insert(0, 0.0);
             }
-            ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
-            top(ui, a, false);
+            ui.p.chart(r, &h, 2.0, load_color(&c, load), true);
+            if gpu {
+                let info = &st.stats.gpu_details;
+                let mut device = a.cut_top(30.0);
+                if let Some(t) = info.temperature {
+                    ui.right(&format!("{t} °C"), device.cut_right(62.0), 13.0, 600, c.text);
+                }
+                ui.text(&info.name, device, 13.0, 600, c.text);
+                let mut mem = a.cut_top(30.0);
+                let usage = match info.used {
+                    Some(v) if info.total > 0 => format!("{} / {}", bytes(v), bytes(info.total)),
+                    Some(v) => bytes(v),
+                    None => tr("Not available").into(),
+                };
+                ui.right(&usage, mem.cut_right(182.0), 13.0, 600, c.text);
+                ui.text(tr("Video memory"), mem, 13.0, 400, c.dim);
+                for (name, value) in st.stats.gpu.iter().take(2) {
+                    let mut row = a.cut_top(32.0);
+                    ui.right(&percent(*value), row.cut_right(60.0), 13.0, 600, load_color(&c, *value));
+                    let label = match name.as_str() {
+                        "Copy" => tr("GPU copy"),
+                        "VideoDecode" => tr("Video decoding"),
+                        "VideoEncode" => tr("Video encoding"),
+                        "LegacyOverlay" => tr("Legacy overlay"),
+                        "Security" => tr("Security engine"),
+                        _ => name,
+                    };
+                    ui.text(label, row, 13.0, 400, c.text);
+                }
+                ui.text(tr("Top GPU apps"), a.cut_top(34.0), 12.5, 600, c.dim);
+                for (exe, value) in &info.apps {
+                    if a.h < 38.0 {
+                        break;
+                    }
+                    let mut row = a.cut_top(38.0);
+                    ui.picture(&IconRef::App(exe.clone()), row.cut_left(26.0).center(24.0, 24.0));
+                    row.cut_left(10.0);
+                    ui.right(&share(*value), row.cut_right(68.0), 12.5, 600, c.text);
+                    ui.text(&st.app_name(exe), row, 13.0, 400, c.text);
+                }
+            } else {
+                top(ui, a, false);
+            }
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
@@ -129,6 +203,21 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }
             a.cut_top(6.0);
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+        }
+        Island::Batteries => {
+            title(ui, &mut a, tr("Batteries"), "");
+            a.cut_top(4.0);
+            ui.button(a.cut_bottom(34.0), None, tr("Bluetooth settings"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
+            a.cut_bottom(6.0);
+            if st.devices.is_empty() {
+                return ui.empty(a, g::HEADPHONES, tr("Nothing connected"), tr("Switch on a controller or headphones"));
+            }
+            ui.out.body = Some((a, st.devices.len() as f32 * DEVICE));
+        }
+        Island::Shelf => {
+            let n = if st.cfg.large_shelf() && st.stash.shelf().next().is_some() { things(st) } else { String::new() };
+            title(ui, &mut a, tr("Shelf"), &n);
+            super::home::shelf(ui, a);
         }
         Island::Ai => limits(ui, a),
         Island::Github => github(ui, a),
@@ -282,6 +371,27 @@ fn plans_height(st: &State) -> f32 {
     plans(st).map(|p| plan_height(p, utc(st))).sum()
 }
 
+fn device(ui: &mut Ui, r: Rect, d: &Device) {
+    let c = ui.c;
+    ui.card(r);
+    let mut q = r.inset(14.0, 11.0);
+    ui.p.icon(device_glyph(d.kind), rect(q.x, q.y, 24.0, 20.0), 16.0, c.dim);
+    let mut t = q.cut_top(20.0);
+    t.cut_left(30.0);
+    let left = charge(ui.st, &d.charge);
+    let w = ui.p.measure(&left, 13.0, 600) + 4.0;
+    ui.right(&left, t.cut_right(w), 13.0, 600, if d.charge.low() { charge_color(&c, &d.charge) } else { c.text });
+    if d.charge.charging {
+        ui.p.icon(g::BOLT, t.cut_right(18.0), 12.0, c.good);
+    }
+    ui.text(&d.name, t, 13.0, 600, c.text);
+    if let Some(why) = about(ui.st, &d.charge) {
+        ui.spot(r, &format!("{}, {left}", d.name), 16.0, Act::None).tip = Some(why.into());
+    }
+    let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
+    ui.p.fill(b, 3.5, c.track);
+    ui.p.fill(rect(b.x, b.y, (b.w * d.charge.level as f32 / 100.0).max(7.0), b.h), 3.5, charge_color(&c, &d.charge));
+}
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
@@ -513,7 +623,7 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
         if let (Some(p), Some(t), Some(cover)) = (player, &ui.st.track, &ui.st.cover) {
             if shot.h > 24.0 && p.app.eq_ignore_ascii_case(&t.app) {
                 let side = (shot.h - 16.0).min(104.0);
-                let tint = music_color(ui.st);
+                let tint = music_color(ui.st, ui.c.accent);
                 ui.p.fill_gradient(shot, 9.0, &[(0.0, tint.alpha(0.26)), (1.0, tint.alpha(0.08))], true);
                 ui.p.image(&cover.1, shot.center(side, side), 10.0, 1.0);
                 return;
@@ -526,6 +636,15 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
 pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
+    if *w == What::Notes {
+        let all: Vec<_> = st.notes.iter().collect();
+        draw_notes(ui, &all);
+        return;
+    }
+    if *w == What::Widget(Island::Batteries) {
+        st.devices.iter().for_each(|d| device(ui, a.cut_top(DEVICE).inset(0.0, 4.0), d));
+        return;
+    }
     if *w == What::Widget(Island::Ai) {
         let all: Vec<_> = plans(st).cloned().collect();
         for p in &all {
@@ -533,6 +652,9 @@ pub fn body(ui: &mut Ui, w: &What) {
             plan(ui, rect(r.x, r.y, r.w, r.h - 10.0), p);
         }
         return;
+    }
+    if *w == What::Widget(Island::Shelf) {
+        return super::home::shelf_body(ui);
     }
     if *w != What::Widget(Island::Wallpaper) {
         return;
@@ -547,6 +669,47 @@ pub fn body(ui: &mut Ui, w: &What) {
             let name = smooth_platform::util::file_stem(p);
             ui.spot(r, &name, 12.0, Act::Wallpaper(p.clone()));
         }
+    }
+}
+
+fn notes_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let mut head = a.cut_top(28.0);
+    a.cut_top(8.0);
+    if !st.notes.is_empty() {
+        let w = ui.p.measure(tr("Clear everything"), 12.0, 600) + 18.0;
+        ui.button(head.cut_right(w), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+        head.cut_right(4.0);
+    }
+    let dnd = st.cfg.alerts.do_not_disturb;
+    let dnd_btn = head.cut_right(28.0);
+    if dnd {
+        ui.p.fill(dnd_btn, 14.0, c.accent.alpha(0.22));
+    }
+    ui.icon_button(dnd_btn, g::MOON, tr("Do not disturb"), Act::Set(std::rc::Rc::new(|cfg| cfg.alerts.do_not_disturb ^= true))).tip = Some(tr("Do not disturb").into());
+    ui.text(tr("Notifications"), head, 15.0, 600, c.text);
+    if st.notes.is_empty() {
+        ui.empty(a, g::BELL, tr("All quiet"), "");
+    } else {
+        ui.out.body = Some((a, st.notes.len() as f32 * 64.0));
+    }
+}
+
+fn draw_notes(ui: &mut Ui, notes: &[&smooth_platform::notify::Note]) {
+    let (st, c) = (ui.st, ui.c);
+    let mut a = ui.p.area();
+    for n in notes {
+        let mut r = a.cut_top(64.0);
+        let hit = rect(r.x, r.y + 1.0, r.w, 62.0);
+        ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id));
+        r.cut_left(8.0);
+        ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
+        r.cut_left(10.0);
+        ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
+        ui.right(&super::home::ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
+        ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
+        let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
+        ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: smooth_compose::Align::Left, color: c.dim, wrap: true });
     }
 }
 

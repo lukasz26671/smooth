@@ -5,8 +5,9 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, BatteryShow, Count, Detail, DiskShows, Island};
 use smooth_core::date::{countdown, minutes, span, Date};
+use smooth_core::devices::{self, Charge};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
 use smooth_core::{rect, Rect};
@@ -20,6 +21,9 @@ const START: &str = "start:";
 const SHOT_H: f32 = 34.0;
 const SHOT_GAP: f32 = 6.0;
 pub const SHOT_ROUND: f32 = 10.0;
+/// The newest things on a large shelf: how many at most, and how large.
+const PICS: usize = 3;
+const THUMB: f32 = 26.0;
 pub const CODE_SIZE: (f32, f32) = (400.0, 196.0);
 
 /// Lays things out from left to right. Without a painter it only measures.
@@ -76,7 +80,12 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
+        s.tip = match i {
+            Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
+            Island::Batteries if !st.devices.is_empty() => Some(s.detail.clone()),
+            Island::Workspaces | Island::Desktop => Some(whole.0.clone()),
+            _ => None,
+        };
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -87,6 +96,7 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
+        Island::Gpu => s.gpu.first().map_or_else(|| tr("Not available").into(), |x| percent(x.1)),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
@@ -98,6 +108,14 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Batteries => {
+            let all = st.devices.iter().map(|d| format!("{} {}", d.name, charge(st, &d.charge))).collect::<Vec<_>>().join(", ");
+            match st.devices.iter().find_map(|d| about(st, &d.charge)) {
+                Some(why) => format!("{all}. {why}"),
+                None => all,
+            }
+        }
+        Island::Shelf => things(st),
         _ => String::new(),
     }
 }
@@ -125,16 +143,22 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
+            Pill::Idle => (idle_label(st), Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Gpu => w("Graphics processor"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Shelf => w("Shelf"),
+        Island::Batteries => w("Batteries"),
+        Island::Workspaces => Some((tr("Workspaces").into(), Act::TaskView)),
+        Island::Desktop => Some((tr("Show desktop").into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
 }
@@ -183,6 +207,32 @@ fn gauge(f: &mut Flow, v: f32, glyph: char) {
         ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, v, load_color(&c, v), c.track);
         ui.p.icon(glyph, r, 10.0, c.dim);
     });
+}
+
+pub fn device_glyph(k: devices::Kind) -> char {
+    match k {
+        devices::Kind::Pad => g::PAD,
+        devices::Kind::Mouse => g::MOUSE,
+        devices::Kind::Keyboard => g::KEYBOARD,
+        devices::Kind::Headphones => g::HEADPHONES,
+        devices::Kind::Other => g::BLUETOOTH,
+    }
+}
+/// What is left, as well as it is known and as the settings want it said.
+pub fn charge(st: &State, b: &Charge) -> String {
+    b.says(st.cfg.batteries.steps_as_numbers)
+}
+/// Why a number of this device has a mark before it, if it does.
+pub fn about(st: &State, b: &Charge) -> Option<&'static str> {
+    (b.rough && st.cfg.batteries.steps_as_numbers).then(|| tr("~ is an estimate: only four steps are reported"))
+}
+pub fn charge_color(c: &Palette, b: &Charge) -> Color {
+    match b.level {
+        _ if b.charging => c.good,
+        0..=10 => c.bad,
+        11..=Charge::LOW => c.warn,
+        _ => c.accent,
+    }
 }
 
 pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
@@ -259,6 +309,11 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
     match i {
+        Island::Shelf => {
+            // As much as there is room for; `layout` has seen to that.
+            let n = f.ui.as_ref().map_or(0, |ui| shelf_widths(st, ui.p.shared()).iter().position(|w| *w <= ui.p.area().w + 1.0).unwrap_or(PICS));
+            return shelf(f, st, if st.cfg.large_shelf() { PICS.saturating_sub(n) } else { 0 });
+        }
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
@@ -310,7 +365,42 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(7.0);
                 f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
             });
+            let unread = st.unread();
+            let dnd = st.cfg.alerts.do_not_disturb;
+            let note_detail = if dnd {
+                tr("Do not disturb").to_string()
+            } else if unread > 0 {
+                unread.to_string()
+            } else {
+                tr("All quiet").to_string()
+            };
+            chunk(f, tr("Notifications"), note_detail, Act::Toggle(What::Notes), &mut |f| {
+                let col = if dnd {
+                    c.faint
+                } else if unread > 0 {
+                    c.accent
+                } else {
+                    c.dim
+                };
+                f.icon(g::BELL, 14.0, col);
+                if unread > 0 && !dnd {
+                    f.gap(5.0);
+                    f.text(&unread.to_string(), 12.5, 600, c.accent);
+                }
+            });
             f.gap(6.0);
+            return;
+        }
+        Island::Workspaces => {
+            f.gap(11.0);
+            f.icon(g::WORKSPACES, 15.0, c.text);
+            f.gap(11.0);
+            return;
+        }
+        Island::Desktop => {
+            f.gap(11.0);
+            f.icon(g::SCREEN, 15.0, c.text);
+            f.gap(11.0);
             return;
         }
         _ => {}
@@ -326,14 +416,19 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(6.0);
             f.sized(&bytes(s.mem_used), &bytes(s.mem_total), 12.5, 400, c.dim);
         }
-        Island::Cpu => {
-            let v = st.stats.cpu;
-            f.icon(g::CPU, 15.0, c.dim);
+        Island::Cpu | Island::Gpu => {
+            let gpu = i == Island::Gpu;
+            let load = if gpu { st.stats.gpu.first().map(|x| x.1) } else { Some(st.stats.cpu) };
+            let v = load.unwrap_or_default();
+            f.icon(if gpu { g::SCREEN } else { g::CPU }, 15.0, c.dim);
             f.gap(7.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
+            f.sized(&load.map_or_else(|| "—".into(), percent), "88%", 13.0, 600, c.text);
             f.gap(8.0);
             f.add(52.0, |ui, r| {
-                let mut h: Vec<f32> = st.cpu.iter().copied().collect();
+                if load.is_none() {
+                    return;
+                }
+                let mut h: Vec<f32> = (if gpu { &st.gpu } else { &st.cpu }).iter().copied().collect();
                 while h.len() < 30 {
                     h.insert(0, 0.0);
                 }
@@ -422,6 +517,33 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(5.0);
             f.text(&span(st.screen.total(day)), 13.0, 600, c.text);
         }
+        Island::Batteries => {
+            let numbers = st.cfg.batteries.show == BatteryShow::Numbers;
+            for (n, d) in st.devices.iter().take(5).enumerate() {
+                f.gap(if n > 0 { 7.0 } else { 0.0 });
+                f.add(24.0, |ui, r| {
+                    ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, d.charge.level as f32 / 100.0, charge_color(&c, &d.charge), c.track);
+                    ui.p.icon(device_glyph(d.kind), r, 11.0, if d.charge.low() { c.text } else { c.dim });
+                });
+                if numbers {
+                    f.gap(5.0);
+                    f.sized(&charge(st, &d.charge), "88%", 13.0, 600, c.text);
+                    f.gap(2.0);
+                }
+            }
+            match &st.devices[..] {
+                [] => {
+                    f.icon(g::BATTERY[10], 17.0, c.dim);
+                    f.gap(7.0);
+                    f.text(tr("Nothing connected"), 12.5, 400, c.dim);
+                }
+                [d] if !numbers => {
+                    f.gap(8.0);
+                    f.sized(&charge(st, &d.charge), "88%", 13.0, 600, c.text);
+                }
+                _ => return f.gap(10.0),
+            }
+        }
         Island::Wallpaper => {
             f.x = 5.0;
             f.add(74.0, |ui, r| {
@@ -435,6 +557,54 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             return;
         }
         _ => {}
+    }
+    f.gap(14.0);
+}
+
+/// How much is on the shelf, in words.
+pub fn things(st: &State) -> String {
+    plural(st.stash.shelf().count() as u64, "thing", "things", ["rzecz", "rzeczy", "rzeczy"])
+}
+/// How wide the shelf can be, from what it likes best down to the small one.
+pub fn shelf_widths(st: &State, sh: &Shared) -> Vec<f32> {
+    let of = |pics| {
+        let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h: H };
+        shelf(&mut f, st, pics);
+        f.x.ceil()
+    };
+    (0..=if st.cfg.large_shelf() { PICS } else { 0 }).rev().map(of).collect()
+}
+/// `pics`: how many of the newest things it shows, or where to drop them; 0 is the small shelf.
+fn shelf(f: &mut Flow, st: &State, pics: usize) {
+    let (c, n, over) = (f.c, st.stash.shelf().count(), st.over);
+    // While something is being dragged it shows where that can go.
+    if let (true, Some(ui)) = (over, &mut f.ui) {
+        let r = ui.p.area();
+        ui.p.fill(r, r.h / 2.0, c.accent.alpha(0.22));
+    }
+    f.gap(10.0);
+    let shown = n.min(pics) as f32;
+    if pics > 0 && (over || n == 0) {
+        f.icon(g::SHELF, 17.0, if over { c.text } else { c.dim });
+        f.gap(7.0);
+        f.text(tr("Drop files here"), 12.5, 400, if over { c.text } else { c.dim });
+        // It opens up for what is coming, and never shrinks under the pointer.
+        if n > 0 {
+            f.x = f.x.max(10.0 + shown * (THUMB + 4.0) + 4.0 + f.sh.measure(&n.to_string(), 13.0, 600, None).0.ceil() + 1.0);
+        }
+    } else if pics > 0 {
+        for i in st.stash.shelf().take(pics) {
+            f.add(THUMB, |ui, r| super::clips::preview(ui, i, r.center(THUMB, THUMB), 7.0));
+            f.gap(4.0);
+        }
+        f.gap(4.0);
+        f.text(&n.to_string(), 13.0, 600, c.text);
+    } else {
+        f.icon(g::SHELF, 17.0, if over || n > 0 { c.text } else { c.dim });
+        if n > 0 {
+            f.gap(8.0);
+            f.text(&n.to_string(), 13.0, 600, c.text);
+        }
     }
     f.gap(14.0);
 }
@@ -456,7 +626,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
-        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
+        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, badge: None, magnify: true });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
@@ -480,7 +650,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
-            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
+            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, badge: st.badge(t), magnify: true });
             if !t.windows.is_empty() {
                 let w = if on {
                     16.0
@@ -496,7 +666,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 } else {
                     c.faint
                 };
-                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), badge: None, magnify: false });
             }
         });
     }
@@ -534,9 +704,19 @@ pub fn greeting(st: &State) -> String {
         format!("{hello}, {name}")
     }
 }
+
+fn idle_label(st: &State) -> String {
+    let remaining = st.todos.iter().filter(|todo| !todo.done).count();
+    if st.cfg.home.todo && remaining > 0 {
+        plural(remaining as u64, "task to do", "tasks to do", ["zadanie do zrobienia", "zadania do zrobienia", "zadań do zrobienia"])
+    } else {
+        greeting(st)
+    }
+}
+
 /// The colour of the album cover, if that is wanted and there is one.
-pub fn music_color(st: &State) -> Color {
-    st.cover.as_ref().and_then(|c| c.2).filter(|_| st.cfg.look.album_colour).unwrap_or(st.pal.accent)
+pub fn music_color(st: &State, accent: Color) -> Color {
+    st.cover.as_ref().and_then(|c| c.2).filter(|_| st.cfg.look.album_colour).unwrap_or(accent)
 }
 
 /// Where the picture of a screenshot sits in the pill.
@@ -553,7 +733,7 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(18.0);
             f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
             f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
+            f.text(&idle_label(st), 13.5, 600, c.text);
             f.gap(20.0);
         }
         Pill::Agents => {
@@ -609,7 +789,7 @@ fn pill(f: &mut Flow, st: &State) {
                 }
             });
             f.gap(14.0);
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st, c.accent))));
             f.gap(16.0);
         }
         Pill::Timer => {
@@ -766,10 +946,30 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn codes_are_split_in_half() {
-        assert_eq!(super::spaced("482913"), "482 913");
-        assert_eq!(super::spaced("1234"), "1234");
-        assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+        assert_eq!(spaced("482913"), "482 913");
+        assert_eq!(spaced("1234"), "1234");
+        assert_eq!(spaced("AB-12-CD"), "AB-12-CD");
+    }
+
+    #[test]
+    fn idle_shows_only_unfinished_tasks_when_enabled() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        assert_eq!(idle_label(&st), greeting(&st));
+        let todo = smooth_core::store::Todo { text: "Task".into(), done: false, day: st.today() };
+        st.todos = vec![todo.clone(); 9];
+        st.todos.push(smooth_core::store::Todo { done: true, ..todo });
+        assert_eq!(idle_label(&st), plural(9, "task to do", "tasks to do", ["zadanie do zrobienia", "zadania do zrobienia", "zadań do zrobienia"]));
+        for todo in &mut st.todos {
+            todo.done = true;
+        }
+        assert_eq!(idle_label(&st), greeting(&st));
+        st.todos[0].done = false;
+        st.cfg.home.todo = false;
+        assert_eq!(idle_label(&st), greeting(&st));
     }
 }

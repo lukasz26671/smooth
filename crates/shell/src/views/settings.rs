@@ -1,10 +1,11 @@
 //! Settings. Each page is a list of rows; every change applies at once.
-use super::bar::{limit, utc};
+use super::bar::{about, charge, limit, utc};
 use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::*;
 use smooth_core::date::minutes;
+use smooth_core::devices::{Device, Kind as Hw};
 use smooth_core::i18n::{plural, tr};
 use smooth_core::release::Version;
 use smooth_core::usage::seats;
@@ -22,8 +23,10 @@ fn page(p: Page) -> (char, &'static str) {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
+        Page::Batteries => (g::BATTERY[5], tr("Batteries")),
         Page::Home => (g::HOME, tr("Home panel")),
         Page::Search => (g::SEARCH, tr("Start and search")),
+        Page::Modules => (g::CODE, tr("Modules")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
         Page::Ai => (g::BOLT, tr("AI limits")),
@@ -135,6 +138,15 @@ impl List<'_, '_, '_> {
         // Whoever cannot see the row hears which one it is.
         self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
     }
+    /// A choice the current mode fixes: shown muted and not clickable.
+    fn pick_locked(&mut self, title: &str, sub: &str, items: &[(&str, bool)]) {
+        let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
+        let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
+        let Some(q) = self.row(title, sub, w) else { return };
+        let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
+        let v: Vec<_> = items.iter().map(|(l, on)| ((*l).to_string(), *on)).collect();
+        self.ui.segments_locked(r, &v);
+    }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
         if let Some(q) = self.row(title, sub, w) {
@@ -172,15 +184,20 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Status => tr("Clock and status"),
         Island::Tray => tr("Tray icons"),
         Island::Pill => tr("Pill"),
+        Island::Workspaces => tr("Workspaces"),
         Island::Apps => tr("Apps"),
+        Island::Desktop => tr("Show desktop"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
+        Island::Gpu => tr("Graphics processor"),
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Shelf => tr("Shelf"),
+        Island::Batteries => tr("Batteries"),
     }
 }
 
@@ -203,11 +220,16 @@ fn rows(l: &mut List, p: Page) {
         Page::Look => {
             l.section(tr("Glass"));
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
-            l.pick(
-                tr("Background"),
-                tr("Live blurs what is behind; wallpaper costs less"),
-                picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
-            );
+            l.pick(tr("Palette"), tr("Tinted follows the wallpaper; Glass is the neutral glass look"), picks!(cfg.look.skin, look.skin; tr("Tinted") => Skin::Tinted, tr("Glass") => Skin::Glass));
+            if cfg.look.skin == Skin::Glass {
+                l.pick_locked(tr("Background"), tr("Glass uses the live background"), &[(tr("Live"), true), (tr("Wallpaper"), false), (tr("Solid"), false)]);
+            } else {
+                l.pick(
+                    tr("Background"),
+                    tr("Live blurs what is behind; wallpaper costs less"),
+                    picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
+                );
+            }
             if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                 l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
@@ -250,7 +272,12 @@ fn rows(l: &mut List, p: Page) {
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
                 let on = cfg.bar.order.contains(&i);
-                l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
+                let sub = match i {
+                    Island::Shelf => tr("Its own place on the bar, instead of a tab in the pill"),
+                    Island::Batteries => tr("Controllers, mouse, keyboard, headphones"),
+                    _ => "",
+                };
+                l.switch(island_name(i), sub, on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
@@ -272,11 +299,19 @@ fn rows(l: &mut List, p: Page) {
                 l.button(&st.app_name(id), tr("Hidden from the bar"), tr("Show again"), Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));
             }
         }
+        Page::Batteries => batteries(l),
         Page::Home => {
             l.section(tr("What the pill opens"));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
+            l.toggle(tr("Show music in the pill"), "", cfg.home.media_pill, |c| c.home.media_pill ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
+            let at = |name, to: Shelf| (name, cfg.shelf() == to, Rc::new(move |c: &mut Config| c.put_shelf(to)) as Change);
+            l.pick(tr("Shelf"), tr("What you drop on it waits there until you need it"), &[at(tr("Off"), Shelf::Off), at(tr("In the pill"), Shelf::Pill), at(tr("On the bar"), Shelf::Bar)]);
+            if cfg.shelf() != Shelf::Off {
+                let sub = tr("Large shows a preview of each file, and the newest ones on the bar");
+                l.pick(tr("Shelf size"), sub, picks!(cfg.home.shelf_size, home.shelf_size; tr("Small") => ShelfSize::Small, tr("Large") => ShelfSize::Large));
+            }
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
             l.toggle(tr("Notifications"), "", cfg.home.notifications, |c| c.home.notifications ^= true);
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
@@ -294,8 +329,59 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
             l.toggle(tr("Show all apps"), tr("Without them only the pinned ones; search still finds everything"), cfg.search.all_apps, |c| c.search.all_apps ^= true);
+            l.section(tr("Shortcuts in Start"));
+            l.toggle(tr("File Explorer"), "", cfg.search.shortcut_explorer, |c| c.search.shortcut_explorer ^= true);
+            l.toggle(tr("Downloads"), "", cfg.search.shortcut_downloads, |c| c.search.shortcut_downloads ^= true);
+            l.toggle(tr("Documents"), "", cfg.search.shortcut_documents, |c| c.search.shortcut_documents ^= true);
+            l.toggle(tr("Pictures"), "", cfg.search.shortcut_pictures, |c| c.search.shortcut_pictures ^= true);
             l.section(tr("Good to know"));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
+        }
+        Page::Modules => {
+            l.section(tr("Modules"));
+            l.note(tr("Modules add commands to Start and search. Each module is a TOML file in the modules folder with its own commands. Nothing in a module runs until you choose its result."));
+            l.button(tr("Modules folder"), tr("Put module files in this folder"), tr("Open folder"), Act::ModulesFolder);
+            l.button(tr("Reload modules"), tr("Read the folder again after adding or changing a file"), tr("Reload"), Act::ModulesReload);
+            l.button(tr("How to write a module"), tr("The format, actions and examples, in the repository"), tr("Open guide"), Act::Url(MODULE_GUIDE.into()));
+            if st.modules.entries.is_empty() {
+                l.note(tr("No modules yet. An example file, getting-started.toml, is in the examples folder of the repository."));
+            }
+            for e in &st.modules.entries {
+                let Some(m) = &e.module else {
+                    l.card(&e.file, tr("Not loaded"), 0.0);
+                    if let Some(err) = &e.error {
+                        l.note(err);
+                    }
+                    continue;
+                };
+                let id = m.id().to_string();
+                let on = cfg.modules.enabled.iter().any(|x| x == &id);
+                let mut bits = vec![e.file.clone()];
+                if !m.version().is_empty() {
+                    bits.push(format!("v{}", m.version()));
+                }
+                bits.push(plural(m.command_count() as u64, "command", "commands", ["polecenie", "polecenia", "poleceń"]));
+                if !m.author().is_empty() {
+                    bits.push(m.author().to_string());
+                }
+                let sub = bits.join(" · ");
+                let toggle = Rc::new(move |c: &mut Config| {
+                    if let Some(at) = c.modules.enabled.iter().position(|x| x == &id) {
+                        c.modules.enabled.remove(at);
+                    } else {
+                        c.modules.enabled.push(id.clone());
+                    }
+                });
+                l.switch(m.name(), &sub, on, Act::Set(toggle));
+                if !m.description().is_empty() {
+                    l.note(m.description());
+                }
+                let mut list: Vec<String> = m.commands().take(8).map(|(title, _, keywords)| format!("{}: {}", title, keywords.join(", "))).collect();
+                if m.command_count() > 8 {
+                    list.push("…".into());
+                }
+                l.note(&list.join(" · "));
+            }
         }
         Page::Alerts => {
             l.section(tr("Notifications"));
@@ -442,7 +528,7 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("There is no account and no tracking. Notes, codes, clipboard and screen time live in one folder on this PC and are never sent anywhere."));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
             l.section(tr("What goes online"));
-            l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
+            l.note(tr("Automatic updates are disabled in this build. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
         }
         Page::About => {
@@ -458,15 +544,91 @@ fn rows(l: &mut List, p: Page) {
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
-            l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+            l.note(tr("Automatic updates are disabled in this build. Build a new version from reviewed source when you want to update."));
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }
     }
 }
 
+fn batteries(l: &mut List) {
+    let st = l.ui.st;
+    let (cfg, b) = (&st.cfg, &st.cfg.batteries);
+    let on = cfg.bar.order.contains(&Island::Batteries);
+    l.section(tr("On the bar"));
+    l.switch(tr("Show on the bar"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Batteries) } else { c.bar.order.push(Island::Batteries) })));
+    if !on {
+        l.note(tr("The island is off, so nothing is read and nothing is said. What is set here counts once it is on."));
+    }
+    l.pick(tr("For each device"), "", picks!(b.show, batteries.show; tr("Rings") => BatteryShow::Rings, tr("Numbers") => BatteryShow::Numbers));
+    let sub = tr("Some only report four steps; the number is then an estimate, ~60%");
+    l.toggle(tr("Controllers in numbers"), sub, b.steps_as_numbers, |c| c.batteries.steps_as_numbers ^= true);
+    l.section(tr("Messages"));
+    l.pick(tr("Warn when low"), "", picks!(cfg.alerts.battery_low, alerts.battery_low; tr("Off") => 0, "10%" => 10, "20%" => 20, "30%" => 30));
+    l.toggle(tr("Say when one connects"), tr("Controllers and headphones, with what is left in them"), cfg.alerts.battery_on, |c| c.alerts.battery_on ^= true);
+    l.toggle(tr("Say when fully charged"), "", cfg.alerts.battery_full, |c| c.alerts.battery_full ^= true);
+    l.toggle(tr("Sound with the messages"), "", b.sound, |c| c.batteries.sound ^= true);
+    l.section(tr("Kinds to show"));
+    l.toggle(tr("Controllers"), "", b.controllers, |c| c.batteries.controllers ^= true);
+    l.toggle(tr("Mice"), "", b.mice, |c| c.batteries.mice ^= true);
+    l.toggle(tr("Keyboards"), "", b.keyboards, |c| c.batteries.keyboards ^= true);
+    l.toggle(tr("Headphones"), "", b.headphones, |c| c.batteries.headphones ^= true);
+    l.section(tr("Reading"));
+    l.toggle(tr("Listen only"), tr("Never asks a device anything, so Logitech devices do not show"), b.listen_only, |c| c.batteries.listen_only ^= true);
+    l.section(tr("Your devices"));
+    if !on {
+        return l.note(tr("Devices are listed while the island is on."));
+    }
+    if st.seen.is_empty() {
+        return l.note(tr("Nothing connected"));
+    }
+    for d in &st.seen {
+        device_row(l, d);
+    }
+    if let Some(why) = st.seen.iter().find_map(|d| about(st, &d.charge)) {
+        l.note(why);
+    }
+}
+
+/// A device with its battery, a button to name it and a switch to leave it out.
+fn device_row(l: &mut List, d: &Device) {
+    let st = l.ui.st;
+    let b = &st.cfg.batteries;
+    if st.field == Some(Field::DeviceName) && st.naming.as_ref().is_some_and(|i| d.ids.contains(i)) {
+        return l.field(&d.name, tr("Enter keeps it; leave empty for its own name"), Field::DeviceName, &d.name);
+    }
+    let own = b.name_of(&d.ids);
+    let name = own.unwrap_or(&d.name).to_string();
+    let kind = match d.kind {
+        Hw::Pad => tr("Controller"),
+        Hw::Mouse => tr("Mouse"),
+        Hw::Keyboard => tr("Keyboard"),
+        Hw::Headphones => tr("Headphones"),
+        Hw::Other => "Bluetooth",
+    };
+    let mut sub = format!("{kind} · {}", charge(st, &d.charge));
+    if own.is_some() {
+        sub = format!("{sub} · {}", d.name);
+    }
+    if !b.kind(d.kind) {
+        sub = format!("{sub} · {}", tr("its kind is off"));
+    }
+    let label = tr("Rename");
+    let w = l.ui.p.measure(label, 13.0, 600) + 32.0;
+    let Some(r) = l.card(&name, &sub, w + 56.0) else { return };
+    let shown = !b.is_hidden(&d.ids);
+    let at = rect(r.right() - ROW_PAD - 56.0 - w, r.cy() - 16.0, w, 32.0);
+    l.ui.button(at, None, label, Kind::Normal, Act::NameDevice(d.ids.clone())).detail = name.clone();
+    let ids = d.ids.clone();
+    let hide = Act::Set(Rc::new(move |c: &mut Config| c.batteries.hide(&ids, shown)));
+    l.ui.toggle(rect(r.right() - 2.0 * ROW_PAD - 42.0, r.y, 2.0 * ROW_PAD + 42.0, r.h), ROW_PAD, ROW_RADIUS, shown, &name, hide);
+}
+
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+
+/// Where the format of a module is written down.
+const MODULE_GUIDE: &str = "https://github.com/fursonek/smooth/blob/main/docs/MODULES.md";
 
 fn accent(l: &mut List) {
     let st = l.ui.st;

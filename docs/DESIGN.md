@@ -25,6 +25,16 @@ shell    state, views, input, and the loop that ties them together
 
 `compose` knows nothing about the shell, `platform` draws nothing, and `core` has no Windows in it.
 
+## Modules
+
+What users add lives in `modules` next to the settings: `.toml` files read at startup and when *Reload* is pressed, never
+while nothing happens. `core/module.rs` parses and checks every file, matches keywords at the start of what was typed,
+fills placeholders and quotes arguments the way Windows expects. A module is data, never code, so no guest code runs in
+Smooth. Parsed commands stay off until their id is in `config.modules.enabled`. `shell/modules.rs` turns their answers
+into hits in Start, and `Act::Module` carries the module id and prepared action: `open` and `copy` reuse the existing
+actions, while `run` starts a program on a worker thread with `util::run` (`runas` when it asks for elevation). The
+enabled list is checked again when an action runs. The format and the Rust API are in [MODULES.md](MODULES.md).
+
 ## One screen
 
 Each monitor has a pair of windows covering all of it:
@@ -125,11 +135,37 @@ lie on top without the keyboard. So whoever starts something says so (`App::expe
 not come forward, is brought to the front by us. If the keyboard has moved on in the meantime, nothing happens. If no window comes, the keyboard
 goes back to where it was before Start.
 
+## Batteries
+
+`platform/devices.rs` asks four places: Bluetooth, the Xbox driver (which only knows four steps), the reports PlayStation pads send
+anyway, and Logitech devices, which answer a question sent to them. It only ever reads. `core/devices.rs` understands the answers,
+puts them into one list and decides when a battery is low. All of this is looked at every five minutes and when Windows says that a
+device came or went, and only while the island is on the bar or its panel is open. A mouse that sleeps does not answer, so its last
+answer counts for three hours.
+
+What is found is kept whole for the settings page, and `[batteries]` decides what of it the bar, the panel and the messages get:
+kinds that are switched off and devices hidden by their id are left out, names of one's own are put in. The warnings stay under
+`[alerts]`, where they were. With `listen_only` nothing is sent to any device, so those that only tell when asked (Logitech) are
+not there. Where only a few steps are known the level is said as a word, or with `steps_as_numbers` as a number with `~` before it:
+the same one the bar is drawn with. A percentage that was reported is always shown as it is. An Xbox pad over Bluetooth has one
+from Windows, and is then left out of what XInput lists.
+
+A DualSense says nothing about its battery over Bluetooth until a program like Steam switches it to its long reports. Smooth leaves
+that switch alone, because older games cannot read those.
+
 ## What was copied
 
 `core/stash.rs` keeps the list, `shell/clips.rs` does everything with it. Pictures are saved the way they were copied, each in a folder
 of its own, so that the file can have a name that says something wherever it is dragged to. The folder is named after the
 picture, so the same one is never there twice. There is room for 60 pictures and 150 other things; what is kept for good does not count.
+
+The shelf is part of the same list. It is a tab in what the pill opens, or an island of its own, never both (`Config::shelf`). What was dropped
+on it is marked (`StashItem::shelf`), so it is opened, copied and dragged by the same code, but it does not grow old and is not swept away with
+the rest. A file on it is only a path: the file stays where it is.
+
+A large shelf (`shelf_size = "large"` under `[home]`) shows previews, on the panel and of the three newest things on the bar. They are loaded like icons,
+and only for what is in sight. On the bar it takes nothing from the others: `layout::islands` gives it the widest of its forms (`bar::shelf_widths`)
+that leaves room for every app, down to the small one, before any app or widget has to go.
 
 Pasting is a short wait rather than an action. The thing goes on the clipboard, the window from before gets the keyboard back, and Ctrl+V is only
 pressed once that window has had it for a moment and *every key is up*. An Enter still held down would repeat in the other window, and in a chat that
@@ -197,6 +233,12 @@ Programs send their icons to the window of class `Shell_TrayWnd`. Smooth has one
 passes it on unchanged, so Explorer stays up to date and takes over without a gap when Smooth ends. The layout of those requests is
 not documented by Microsoft; the notes of the [ManagedShell](https://github.com/cairoshell/ManagedShell) project (Apache-2.0) were the source.
 The parser accepts any bytes without panicking.
+
+The number on the button of a chat program comes another way. `ITaskbarList` asks the first `Shell_TrayWnd` for the window that keeps the list of
+tasks, in the property `TaskbandHWND`, and sends its requests there. Ours names a window of our own, which keeps the small picture of
+`SetOverlayIcon` and passes every request on to Explorer's. A program asks for that window once and holds on to it until it is gone. So one that
+was running before Smooth started may go on talking to Explorer directly, and shows its badge here after its own next start. When
+Smooth ends, programs find Explorer's by themselves, and ours again with the next change of their badge.
 
 ## Limits and faces
 
@@ -270,7 +312,7 @@ Every file is written next to the old one and then swapped in, so a power cut le
 ## Trying things
 
 - `smooth --try` starts beside the taskbar and takes no keys.
-- `smooth --render <view> out.png [light] [pl] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
+- `smooth --render <view> out.png [light] [pl] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`, `shelf`, `shelf-large-bar`,
   `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
 - `smooth --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
   Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`. Pictures and the film are put together from these.

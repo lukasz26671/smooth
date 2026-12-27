@@ -5,9 +5,10 @@ use crate::ui::*;
 use crate::{layout, views};
 use smooth_compose::{Bitmap, Gfx, Painter};
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Agents, Config, Island};
+use smooth_core::color::{rgb, Color};
+use smooth_core::config::{Agents, BatteryShow, Config, Island, ShelfSize};
 use smooth_core::date::Date;
+use smooth_core::devices::{Charge, Device, Kind};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Sky, Town, Weather};
 use smooth_core::i18n::tr;
@@ -39,6 +40,10 @@ pub fn run(args: &[String]) -> Result<()> {
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if val("skin") == Some("glass") {
+            st.cfg.look.skin = smooth_core::config::Skin::Glass;
+            st.pal = crate::state::palette(&st.cfg.look, !has("light"), st.accent);
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -92,6 +97,58 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "notes" => {
             st.tab = Tab::Notes;
             What::Home
+        }
+        "shelf" | "shelf-empty" | "shelf-over" | "shelf-bar" | "shelf-bar-empty" | "shelf-bar-over" | "shelf-island" | "shelf-island-over" => {
+            st.tab = Tab::Shelf;
+            if !name.ends_with("empty") {
+                let f = |n: &str| format!(r"C:\Windows\{n}");
+                st.stash.shelve(StashKind::Text("Meet at the north entrance, 13:00".into()), 0);
+                st.stash.shelve(StashKind::Files(["Web\\Screen\\img105.jpg", "notepad.exe", "Web", "win.ini"].map(f).to_vec()), 0);
+            }
+            st.over = name.ends_with("over");
+            match name {
+                n if n.starts_with("shelf-bar") => What::Widget(Island::Shelf),
+                n if n.starts_with("shelf-island") => What::Island(Island::Shelf),
+                _ => What::Home,
+            }
+        }
+        // The same with previews: `shelf-large` in the pill, `shelf-large-bar` on its own, `shelf-large-island`, `shelf-large-whole` bar.
+        n if n.starts_with("shelf-large") => {
+            st.tab = Tab::Shelf;
+            st.cfg.home.shelf_size = ShelfSize::Large;
+            let all = [
+                "Web\\Wallpaper\\Windows\\img19.jpg",
+                "notepad.exe",
+                "Web\\Wallpaper\\ThemeB\\img25.jpg",
+                "Web",
+                "Gone\\Quarterly report, last version before the meeting (final).pdf",
+                "Web\\Wallpaper\\ThemeC\\img30.jpg",
+                "win.ini",
+                "Web\\Wallpaper\\ThemeD\\img33.jpg",
+                "explorer.exe",
+                "Gone\\Photo from the harbour.jpg",
+                "Web\\Wallpaper\\ThemeA\\img21.jpg",
+                "Fonts\\segoeui.ttf",
+                "System32\\drivers\\etc\\hosts",
+                "Media\\Alarm01.wav",
+            ];
+            let (over, many) = (n.ends_with("over"), n.ends_with("many"));
+            if !n.contains("empty") {
+                let few = if many { all.len() } else { 3 };
+                st.stash.shelve(StashKind::Text("https://www.rust-lang.org/learn".into()), 0);
+                st.stash.shelve(StashKind::Text("Meet at the north entrance, 13:00. Bring the blue folder and both sets of keys, and ask for the tide table at the desk.".into()), 0);
+                st.stash.shelve(StashKind::Files(all[..few].iter().rev().map(|n| format!(r"C:\Windows\{n}")).collect()), 0);
+            }
+            st.over = over;
+            match n["shelf-large".len()..].split('-').nth(1) {
+                Some("bar") => What::Widget(Island::Shelf),
+                Some("island") => What::Island(Island::Shelf),
+                Some("whole") => {
+                    st.cfg.bar.order = vec![Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Disk, Island::Shelf];
+                    return Some(vec![]);
+                }
+                _ => What::Home,
+            }
         }
         "start" => What::Start,
         "search" => {
@@ -203,9 +260,33 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "welcome0" => What::Welcome(0),
         "welcome1" => What::Welcome(1),
         "welcome2" => What::Welcome(2),
+        // What only reports steps, in words and as numbers.
+        "widget-batteries-words" | "widget-batteries-estimate" => {
+            st.cfg.batteries.steps_as_numbers = name.ends_with("estimate");
+            What::Widget(Island::Batteries)
+        }
+        "island-batteries-numbers" => {
+            st.cfg.batteries.show = BatteryShow::Numbers;
+            What::Island(Island::Batteries)
+        }
+        // The page with the island on, with a name of one's own and one device left out; and the same while a name is written.
+        "settings-batteries" | "settings-batteries-name" => {
+            st.cfg.bar.order.push(Island::Batteries);
+            st.cfg.batteries.rename(&["Mouse".into()], "Desk mouse");
+            st.cfg.batteries.hide(&["Keyboard".into()], true);
+            st.seen = st.devices.clone();
+            if name.ends_with("name") {
+                st.naming = Some("Mouse".into());
+                st.drafts.insert(Field::DeviceName, TextBox::new("Desk mouse"));
+                st.field = Some(Field::DeviceName);
+            }
+            What::Settings(Page::Batteries)
+        }
+        "settings-batteries-off" => What::Settings(Page::Batteries),
         _ => match name.split_once('-') {
             Some(("settings", p)) => What::Settings(page(p)?),
             Some(("widget", i)) => What::Widget(island(i)?),
+            Some(("island", i)) => What::Island(island(i)?),
             Some(("pill", mode)) => {
                 if mode != "music" {
                     st.track = None;
@@ -343,7 +424,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             let mut sprites = vec![];
             for (i, s) in out.sprites.iter().enumerate() {
                 let (w, h) = ((s.r.w * scale * 1.5).ceil() as u32, (s.r.h * scale * 1.5).ceil() as u32);
-                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, &s.draw, p.area()))?;
+                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, s, p.area()))?;
                 let name = file(&format!("-{i}"));
                 os::image::save_png(&dir.join(&name), &Pixels { w, h, bgra })?;
                 sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
@@ -405,7 +486,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.stroke(r, q, 2.0, st.pal.accent);
         }
         for s in &out.sprites {
-            draw_sprite(p, &st.pal, &s.draw, s.r);
+            draw_sprite(p, &st.pal, s, s.r);
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
@@ -484,7 +565,13 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
+    let example = smooth_core::module::Module::parse(include_str!("../../../examples/modules/getting-started.toml")).unwrap();
+    cfg.modules.enabled = vec![example.id().to_string()];
     let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, accent: None });
+    st.modules.entries = vec![
+        crate::modules::Entry { file: "getting-started.toml".into(), module: Some(example), error: None },
+        crate::modules::Entry { file: "my-tools.toml".into(), module: None, error: Some("command 1: missing action".into()) },
+    ];
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();
@@ -509,7 +596,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
         st.wallpaper = Some(Bitmap::new(p.w, p.h, p.bgra));
     }
-    st.pal = Palette::new(dark, st.accent, st.cfg.look.tint);
+    st.pal = crate::state::palette(&st.cfg.look, dark, st.accent);
     let app = |id: &str, name: &str, t: &str| os::apps::App { id: id.into(), name: name.into(), target: t.into(), ..Default::default() };
     st.apps = vec![
         app("Microsoft.Windows.Explorer", "Explorer", ""),
@@ -547,6 +634,9 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     }
     st.active = 21;
     st.attention.insert(61);
+    // A red dot, the plainest badge there is.
+    let round = (0..1024i32).flat_map(|i| if (i % 32 * 2 - 31).pow(2) + (i / 32 * 2 - 31).pow(2) < 900 { [60, 60, 230, 255] } else { [0; 4] }).collect();
+    st.badges.insert(61, Bitmap::new(32, 32, round));
     st.switch = st.wins.iter().map(|w| w.hwnd).collect();
     st.selected = 1;
     let mut cover = vec![];
@@ -583,7 +673,14 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    let bt = |n: &str, connected, battery| os::net::Bluetooth { id: n.into(), name: n.into(), connected, battery, kind: Default::default() };
+    let left = |name: &str, kind, level, rough, charging| Device { ids: vec![name.into()], name: name.into(), kind, charge: Charge { level, rough, charging } };
+    st.devices = vec![
+        left("Xbox Controller", Kind::Pad, 60, true, false),
+        left("Mouse", Kind::Mouse, 18, false, false),
+        left("Keyboard", Kind::Keyboard, 63, false, true),
+        left("Headphones", Kind::Headphones, 80, false, false),
+    ];
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
@@ -603,7 +700,23 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
-    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
+    st.stats = os::stats::Stats {
+        gpu_details: Default::default(),
+        gpu: vec![("3D".into(), 0.62), ("Copy".into(), 0.12)],
+        cpu: 0.41,
+        mem_used: 27 * GB,
+        mem_total: 32 * GB,
+        disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)],
+        down: 1.4e6,
+        up: 9.2e4,
+    };
+    let info = &mut st.stats.gpu_details;
+    info.name = "NVIDIA GeForce RTX 3060 Ti".into();
+    info.temperature = Some(58);
+    info.total = 8 * GB;
+    info.used = Some(3 * GB);
+    info.apps = vec![("Blender.exe".into(), 0.55), ("Browser.exe".into(), 0.07)];
+    st.gpu = (0..60).map(|i| 0.62 + 0.18 * (i as f32 * 0.7).sin()).collect();
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
